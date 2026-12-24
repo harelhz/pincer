@@ -106,7 +106,7 @@ async fn zones(rep: &mut Report) {
     for domain in domains.iter().take(5) {
         if stop::requested() { return; }
         stage("DNS", &format!("{domain}, asking {}", servers.join(", ")));
-        let args = dns::DnsArgs { domain: domain.clone(), wordlist: None, resolver: servers.clone(), threads: 100, no_brute: false, permute: false, ptr: vec![] };
+        let args = dns::DnsArgs { domain: domain.clone(), wordlist: None, resolver: servers.clone(), threads: 100, no_brute: false, permute: false, ptr: vec![], only_given: true };
         match dns::run(&args).await {
             Ok(r) => {
                 // Names in the zone may lead to web sites that the bare address does not show.

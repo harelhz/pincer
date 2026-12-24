@@ -311,3 +311,27 @@ fn system_resolvers_keep_their_order() {
     let r = pincer(&["dns", "corp.test", "-w", &words(&list)]);
     assert_eq!(names(&r, "A").len(), 300, "{}{}", r.out, r.err);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recon_asks_no_server_outside_the_range() {
+    let (hosts, nss) = (words("127.0.0.1 corp.test\n"), words("hosts: files\n"));
+    if !own_network("recon_asks_no_server_outside_the_range", &format!("mount --bind '{hosts}' /etc/hosts && mount --bind '{nss}' /etc/nsswitch.conf")) { return; }
+    let zone = |n: &str, t: u16| match (n, t) {
+        ("corp.test", SOA) => (0, vec![soa(n)]),
+        ("corp.test", NS) => (0, vec![rr(n, NS, &wire("ns1.corp.test")), rr(n, NS, &wire("ns2.corp.test"))]),
+        ("corp.test", A) | ("ns1.corp.test", A) => (0, vec![rr(n, A, &[127, 0, 0, 1])]),
+        ("ns2.corp.test", A) => (0, vec![rr(n, A, &[127, 0, 0, 9])]),
+        _ => (NO, vec![]),
+    };
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (udp, tcp) = (asked.clone(), asked.clone());
+    server_at("127.0.0.9:53", move |_, _| { udp.fetch_add(1, Relaxed); (NO, vec![]) }, move |_, _| { tcp.fetch_add(1, Relaxed); });
+    server_at("127.0.0.1:53", zone, |q, s| {
+        let (n, t, end) = question(q);
+        let _ = s.write_all(&framed(message(q, end, if t == AXFR { (0, vec![soa(&n), a("vpn.corp.test", 7), soa(&n)]) } else { (NO, vec![]) })));
+    });
+    let r = pincer(&["recon", "corp.test", "-p", "53", "--skip", "tls,web"]);
+    assert!(r.out.contains("Zone transfer allowed") && records(&r, "A").iter().any(|x| x.0 == "vpn.corp.test"), "{}{}", r.out, r.err);
+    assert_eq!(asked.load(Relaxed), 0, "{}", r.out);
+}

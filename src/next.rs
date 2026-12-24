@@ -15,6 +15,15 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// searchsploit runs its search terms through the shell once more, so quotes do not help there.
+fn searchsploit(product: &str, version: &str) -> Option<String> {
+    let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || "._+-".contains(c) { c } else { ' ' }).collect::<String>();
+    let words = safe(product) + " " + &safe(version.split_whitespace().next()?);
+    // A word with a dash in front would be an option.
+    let words: Vec<&str> = words.split_whitespace().map(|w| w.trim_start_matches('-')).filter(|w| !w.is_empty()).collect();
+    (words.len() > 1).then(|| format!("searchsploit '{}'", words.join(" ")))
+}
+
 fn url_host(host: &str) -> String { if host.contains(':') { format!("[{host}]") } else { host.into() } }
 
 fn for_service(host: &str, domain: &str, s: &Service) -> Vec<(&'static str, String)> {
@@ -112,9 +121,8 @@ pub fn steps(r: &Report) -> Vec<Step> {
         for s in &h.services {
             if s.name == "domain" && !r.records.is_empty() { continue; }
             for (why, cmd) in for_service(who, domain.unwrap_or("DOMAIN"), s) { add(&format!("{who}:{}", s.port), why, cmd); }
-            if !s.product.is_empty() && s.version.starts_with(|c: char| c.is_ascii_digit()) && !s.is_http() {
-                let v = s.version.split_whitespace().next().unwrap_or("");
-                add(&format!("{who}:{}", s.port), "Check for public exploits", format!("searchsploit {}", quote(&format!("{} {v}", s.product))));
+            if !s.product.is_empty() && s.version.starts_with(|c: char| c.is_ascii_digit()) && !s.is_http() && let Some(cmd) = searchsploit(&s.product, &s.version) {
+                add(&format!("{who}:{}", s.port), "Check for public exploits", cmd);
             }
         }
     }
@@ -175,6 +183,9 @@ mod tests {
         has("10.0.0.5:80, 10.0.0.5:81", "searchsploit 'Apache 2.4.49'");
         has("http://10.0.0.5/a b.sql", "curl -sk 'http://10.0.0.5/a b.sql'");
         has("DNS", "pincer scan 10.0.0.9 -p quick");
+        assert_eq!(searchsploit("Foo$(touch${IFS}x) \"`id`", "1.0 (x)").as_deref(), Some("searchsploit 'Foo touch IFS x id 1.0'"));
+        assert_eq!(searchsploit("--update -x a", "-m1").as_deref(), Some("searchsploit 'update x a m1'"));
+        assert_eq!((searchsploit("$()", "1.0"), searchsploit("x", "")), (None, None));
         has("10.0.0.5:80", "pincer fuzz -u http://10.0.0.5:80 -H 'Host: FUZZ.lab.test' -w subdomains.txt");
     }
 }

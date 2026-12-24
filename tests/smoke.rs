@@ -75,3 +75,12 @@ fn recon_skips_what_it_is_told_to() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.out.contains("▶ Web checks") && !r.out.contains("▶ Crawl") && !r.out.contains("▶ Content discovery"), "{}", r.out);
 }
+
+/// searchsploit runs its search terms through a shell of its own, so quotes would not be enough.
+#[test]
+fn hostile_versions_do_not_reach_the_shell() {
+    let mysql = banner(b"\x51\0\0\0\x0a5.7.1$(touch${IFS}pwned)\0\x01\0\0\0abcdefgh\0\xff\xf7\x21\x02\0\xff\x81\x15\0\0\0\0\0\0\0\0\0\0abcdefghijkl\0mysql_native_password\0", |_| vec![]).port();
+    let r = pincer(&["recon", "127.0.0.1", "-p", &mysql.to_string()]);
+    let search = r.json["next"].as_array().unwrap().iter().filter_map(|s| s["command"].as_str()).find(|c| c.starts_with("searchsploit")).unwrap_or_else(|| panic!("{}", r.out));
+    assert!(search.contains("5.7.1") && !search.contains(['$', '(', '`', ';', '{', '"', '\\']), "{search}");
+}

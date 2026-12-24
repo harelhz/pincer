@@ -62,6 +62,9 @@ pub struct DnsArgs {
     /// Look up the names of all addresses in a network, e.g. 10.0.0.0/24 (repeatable)
     #[arg(long, value_name = "CIDR")]
     pub ptr: Vec<String>,
+    /// Ask nobody but the given resolvers for a transfer. Set by recon, which stays inside the scanned range.
+    #[arg(skip)]
+    pub only_given: bool,
 }
 
 /// A name as it goes over the wire: lower case, without the final dot, and in Punycode if it is not ASCII.
@@ -140,7 +143,7 @@ pub async fn run(a: &DnsArgs) -> Result<Report> {
         let base = records(&domain, &res, &mut out).await;
         if base.answers {
             services(&domain, &res, &mut out).await;
-            transfers(&domain, base.ns, &res, &mut out).await;
+            transfers(&domain, if a.only_given { vec![] } else { base.ns }, &res, &mut out).await;
         }
         let own = |n: &str| n.ends_with(&format!(".{domain}")).then(|| n.to_string());
         if !a.no_brute && !base.answers && !stop::requested() { ui::warn("nothing answers questions about this domain, so there is no brute force"); }
