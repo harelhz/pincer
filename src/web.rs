@@ -1,16 +1,34 @@
 //! nikto-style web server scanner.
-use crate::net::{self, ClientOpts, Page, fetch};
-use crate::report::{Finding, Report, Severity::{self, *}, ver};
-use crate::web_checks::{CHECKS, DIRS, TECH};
+//!
+//! The start page is judged first, after following its redirects. Then several
+//! hundred paths and a few special requests go out in parallel. Every request
+//! that gets no answer is counted, because a silent gap looks like a good result.
+use crate::http::pace::{Pace, Trouble, retry_after};
+use crate::http::raw::{Client, Fail, Origin, Session, Want, Why, basic, split};
+use crate::http::{Page, parse_headers, until_stop};
+use crate::report::{Finding, Report, Severity::{self, *}};
 use crate::ui;
 use anyhow::{Context, Result};
-use regex::bytes::Regex;
-use reqwest::{Client, Method, RequestBuilder, Url};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use reqwest::Url;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
-const CAP: usize = 256 * 1024;
+mod active;
+mod custom;
+mod known;
+mod passive;
+mod paths;
+
+/// Enough to recognize any page; archives and dumps are not read to the end.
+const CAP: usize = 256 << 10;
+/// After this many failures in a row the start page is asked whether the server is still there.
+const SILENT: u32 = 20;
+/// How often a request is repeated with fewer connections if it failed without an answer.
+const ROUNDS: u32 = 4;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct WebArgs {
@@ -25,216 +43,357 @@ pub struct WebArgs {
     /// Extra header "Name: value" (repeatable)
     #[arg(short = 'H', long)]
     pub header: Vec<String>,
-    /// Proxy, e.g. http://127.0.0.1:8080
+    /// Proxy, e.g. http://127.0.0.1:8080 or socks5://127.0.0.1:1080
     #[arg(short = 'x', long)]
     pub proxy: Option<String>,
+    /// Your own checks from a TOML file, see examples/checks.toml (repeatable)
+    #[arg(long, value_name = "FILE")]
+    pub checks: Vec<PathBuf>,
+    /// Send at most this many requests per second
+    #[arg(long)]
+    pub rate: Option<u32>,
 }
 
-#[derive(Clone)]
-struct Ctx { http: Client, base: Url, headers: Arc<Vec<(String, String)>> }
-impl Ctx {
-    fn req(&self, m: Method, path: &str) -> RequestBuilder {
-        let url = format!("{}{path}", self.base.as_str().trim_end_matches('/'));
-        self.headers.iter().fold(self.http.request(m, url), |r, (k, v)| r.header(k, v))
+impl WebArgs {
+    /// The defaults for one URL, as `pincer web URL` uses them.
+    pub fn simple(url: &str) -> Self {
+        Self { url: url.into(), threads: 24, timeout: 8, header: vec![], proxy: None, checks: vec![], rate: None }
     }
 }
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// Technologies seen so far, with their version or an empty string.
+type Techs = BTreeMap<&'static str, String>;
+fn note(techs: &mut Techs, seen: Vec<(&'static str, String)>) {
+    for (t, v) in seen { let e = techs.entry(t).or_default(); if e.is_empty() { *e = v; } }
+}
+
+/// One answer on the way to the start page.
+struct Hop { to: Origin, url: String, page: Page }
+struct Visit {
+    hops: Vec<Hop>,
+    /// Where the last redirect leads if it was not followed, and why.
+    away: Option<(String, String)>,
+}
+
+/// What all checks share.
+struct Ctx {
+    client: Arc<Client>,
+    to: Origin,
+    /// Directory of the target URL without the final slash, empty for the top.
+    base: String,
+    headers: Vec<(String, String)>,
+    pace: Pace,
+    slots: Semaphore,
+    /// Slots in use or free. Servers that limit the connections of a client get fewer.
+    open: AtomicUsize,
+    idle: Mutex<Vec<Session>>,
+    /// Status of the start page: a server that says 503 to that is not just busy.
+    normal: AtomicU16,
+    /// The server has answered before.
+    alive: AtomicBool,
+    silent: AtomicU32,
+    gone: AtomicBool,
+    /// Requests wanted, and those that got no answer.
+    asked: AtomicU64,
+    lost: AtomicU64,
+    last_error: Mutex<String>,
+    findings: Mutex<Vec<Finding>>,
+    techs: Mutex<Techs>,
+    /// Optional hardening that is missing; becomes one finding.
+    missing: Mutex<Vec<&'static str>>,
+    bar: indicatif::ProgressBar,
+}
+
+impl Ctx {
+    fn new(a: &WebArgs) -> Result<(Self, String)> {
+        let url = split(a.url.trim().as_bytes()).context("bad URL")?;
+        let mut headers = parse_headers(&a.header)?;
+        if let Some(l) = &url.login && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) { headers.push(("Authorization".into(), basic(l))); }
+        let mut start = Vec::new();
+        crate::http::raw::encode(url.target.split(|b| *b == b'#').next().unwrap_or_default(), &mut start);
+        let mut start = String::from_utf8_lossy(&start).into_owned();
+        if !start.starts_with('/') { start.insert(0, '/'); }
+        let threads = a.threads.clamp(1, 1000);
+        let cx = Self {
+            client: Client::new(Duration::from_secs(a.timeout.max(1)), a.proxy.as_deref())?,
+            to: url.origin, base: directory(&start), headers, pace: Pace::new(a.rate, threads), slots: Semaphore::new(threads), open: AtomicUsize::new(threads),
+            idle: Mutex::default(), normal: AtomicU16::new(503), alive: AtomicBool::new(false), silent: AtomicU32::new(0), gone: AtomicBool::new(false), asked: AtomicU64::new(0), lost: AtomicU64::new(0),
+            last_error: Mutex::default(), findings: Mutex::default(), techs: Mutex::default(), missing: Mutex::default(), bar: indicatif::ProgressBar::hidden(),
+        };
+        Ok((cx, start))
+    }
+
+    fn add(&self, f: Finding) { lock(&self.findings).push(f); }
+    fn url(&self, path: &str) -> String { self.to.url() + path }
+    /// Where to look for a path: below the target URL, and at the top of the server.
+    fn bases(&self) -> Vec<&str> { if self.base.is_empty() { vec![""] } else { vec![&self.base, ""] } }
+
+    /// GET a path of the target. No answer counts as lost.
+    async fn get(&self, path: &str) -> Option<Page> { self.ask("GET", path, &[]).await }
+    async fn ask(&self, method: &str, path: &str, extra: &[(&str, &str)]) -> Option<Page> {
+        self.asked.fetch_add(1, Relaxed);
+        self.send(&self.to, method, path, extra).await.map_err(|e| {
+            self.lost.fetch_add(1, Relaxed);
+            *lock(&self.last_error) = e.text;
+        }).ok()
+    }
+
+    async fn send(&self, to: &Origin, method: &str, target: &str, extra: &[(&str, &str)]) -> Result<Page, Fail> {
+        let mut headers = self.headers.clone();
+        headers.retain(|(k, _)| !extra.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)));
+        headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let req = self.client.request(to, method, target.as_bytes(), &headers, b"");
+        let (mut closed, mut round) = (0, 0);
+        loop {
+            let slot = self.slots.acquire().await;
+            // An open connection has proved that it is welcome.
+            let mut s = lock(&self.idle).pop().unwrap_or_else(|| Session::new(&self.client));
+            let got = self.exchange(&mut s, to, &req).await;
+            if s.open() { lock(&self.idle).push(s); }
+            let alive = self.alive.load(Relaxed);
+            let refused = !self.gone.load(Relaxed) && match &got {
+                Err(e) if alive => match e.why { Why::Closed | Why::Unreachable => round < ROUNDS, Why::Filtered => round < 1, _ => false },
+                // Others may use up the connections. Everything depends on the first page, so it gets a second chance.
+                Err(e) => e.why == Why::Closed && round < 3,
+                Ok(_) => false,
+            };
+            // Too many connections at once are a common reason, so the next try comes with one less.
+            let full = refused && alive || self.open.load(Relaxed) > self.pace.workers();
+            let open = self.open.load(Relaxed);
+            if full && open > 1 && self.open.compare_exchange(open, open - 1, Relaxed, Relaxed).is_ok() {
+                if let Ok(p) = slot { p.forget(); }
+                closed += usize::from(refused);
+            }
+            if !refused {
+                // If that did not help, it was due to the request, and the others may go on as before.
+                if got.is_err() && closed > 0 { self.open.fetch_add(closed, Relaxed); self.slots.add_permits(closed); }
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(50 << round)).await;
+            round += 1;
+        }
+    }
+
+    /// Send a request on one connection until there is an answer that says something.
+    async fn exchange(&self, s: &mut Session, to: &Origin, req: &[u8]) -> Result<Page, Fail> {
+        let mut tries = 0;
+        loop {
+            if self.gone.load(Relaxed) { return Err(Fail { why: Why::Unreachable, text: "the target no longer answers".into(), reused: false }); }
+            self.pace.turn().await;
+            let at = Instant::now();
+            tries += 1;
+            match s.send(to, req, Want { head: false, cap: CAP, skip: false }).await {
+                Ok(r) => {
+                    self.silent.store(0, Relaxed);
+                    if !matches!(r.status, 429 | 503) || r.status == self.normal.load(Relaxed) {
+                        self.alive.store(true, Relaxed);
+                        self.pace.answered(at);
+                        return Ok(r.page());
+                    }
+                    // One page that says 503 may just be broken; many of them are a sign.
+                    let slow = r.status == 429 || self.pace.failed();
+                    if slow { self.slow_down(at, r.status, retry_after(r.header("retry-after"))); }
+                    if tries >= if slow { 6 } else { 3 } || self.gone.load(Relaxed) { return Err(Fail { why: Why::Busy, text: format!("the server answers {}", r.status), reused: false }); }
+                    if !slow { tokio::time::sleep(Duration::from_millis(300)).await; }
+                }
+                // The server may just have closed an idle connection. A timeout is not worth the same wait again.
+                Err(e) if tries < 2 && (e.reused || e.why == Why::Closed) => {}
+                Err(e) => {
+                    if (self.silent.fetch_add(1, Relaxed) + 1).is_multiple_of(SILENT) { self.still_there(&e).await; }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn slow_down(&self, at: Instant, status: u16, ask: Option<Duration>) {
+        let Some(s) = self.pace.slow_down(at, ask, Trouble::Busy) else { return };
+        if s.over && !self.gone.swap(true, Relaxed) { self.warn(&format!("the server answers {status}, and waiting does not help; stopping here. Try again later with a low --rate")); }
+        else if !s.over && (s.first || s.pause > Duration::from_secs(4)) { self.warn(&format!("the server answers {status}; {s}")); }
+    }
+    fn warn(&self, text: &str) { self.bar.suspend(|| ui::warn(&ui::clean(text))); }
+
+    /// Many failures in a row may be due to the paths, for example when a
+    /// firewall cuts them off. Then the start page still gets an answer.
+    async fn still_there(&self, e: &Fail) {
+        let req = self.client.request(&self.to, "GET", b"/", &self.headers, b"");
+        for _ in 0..3 {
+            self.pace.turn().await;
+            match Session::new(&self.client).send(&self.to, &req, Want { head: false, cap: 1 << 10, skip: true }).await {
+                Ok(_) => return,
+                Err(e) if matches!(e.why, Why::Timeout | Why::Filtered) => break,
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+            // The server may refuse new connections only, and still answer on the others.
+            if self.silent.load(Relaxed) < SILENT { return; }
+        }
+        if !self.gone.swap(true, Relaxed) { self.warn(&format!("the target no longer answers ({}), stopping here", e.text)); }
+    }
+
+    /// Ask for the start page and follow redirects as long as they stay on this host.
+    async fn visit(&self, start: &str) -> Result<Visit, Fail> {
+        let (mut to, mut target) = (self.to.clone(), start.to_string());
+        let mut v = Visit { hops: vec![], away: None };
+        loop {
+            let url = to.url() + &target;
+            let page = match self.send(&to, "GET", &target, &[]).await {
+                Ok(p) => p,
+                Err(e) if v.hops.is_empty() => return Err(e),
+                Err(e) => { v.away = Some((url, format!("It does not answer: {e}"))); return Ok(v); }
+            };
+            let next = Some(page.header("location")).filter(|l| page.status / 100 == 3 && !l.is_empty()).and_then(|l| Url::parse(&url).ok()?.join(&l).ok());
+            v.hops.push(Hop { to: to.clone(), url, page });
+            let Some(next) = next else { return Ok(v) };
+            match origin(&next) {
+                Some(o) if same_site(&o.host, &to.host) => {
+                    if v.hops.len() > 5 { v.away = Some((next.to_string(), "The redirects go in circles, or on for too long.".into())); return Ok(v); }
+                    to = o;
+                    target = next.path().to_string() + &next.query().map(|q| format!("?{q}")).unwrap_or_default();
+                }
+                other => {
+                    let why = if other.is_some() { "That is another host, so only this one was checked. Scan that name as well; it may have to go into /etc/hosts first." } else { "That is no web address." };
+                    v.away = Some((next.to_string(), why.into()));
+                    return Ok(v);
+                }
+            }
+        }
+    }
+
+    /// Whether everything on this server is redirected to `other`, not just the start page.
+    async fn moved_to(&self, other: &Origin) -> bool {
+        let Ok(p) = self.send(&self.to, "GET", &format!("/{}", random()), &[]).await else { return false };
+        p.status / 100 == 3 && Url::parse(&self.to.url()).ok().and_then(|u| u.join(&p.header("location")).ok()).and_then(|u| origin(&u)).as_ref() == Some(other)
+    }
+}
+
+fn origin(u: &Url) -> Option<Origin> {
+    let tls = match u.scheme() { "http" => false, "https" => true, _ => return None };
+    Some(Origin { tls, host: u.host_str()?.trim_matches(['[', ']']).into(), port: u.port_or_known_default()? })
+}
+
+/// `example.com` and `www.example.com` are the same site, on any port.
+fn same_site(a: &str, b: &str) -> bool {
+    let bare = |h: &str| { let h = h.to_ascii_lowercase(); h.strip_prefix("www.").map(String::from).unwrap_or(h) };
+    bare(a) == bare(b)
+}
+
+/// The directory of a URL path, without the final slash. A last name without an
+/// extension, as in `/app`, counts as a directory.
+fn directory(target: &str) -> String {
+    let path = target.split('?').next().unwrap_or_default().trim_end_matches('/');
+    match path.rsplit_once('/') {
+        Some((dir, name)) if name.contains('.') || target.split('?').next().is_some_and(|p| p.len() == path.len()) && target.contains('?') => dir.into(),
+        _ => path.into(),
+    }
+}
+
+/// A name that cannot exist.
+fn random() -> String { std::iter::repeat_with(fastrand::alphanumeric).take(14).collect::<String>().to_lowercase() }
+
+/// Today as `YYYY-MM-DD`.
+fn today() -> String { crate::report::now().chars().take(10).collect() }
 
 pub async fn run(a: &WebArgs) -> Result<Report> {
     let started = Instant::now();
-    let raw = if a.url.contains("://") { a.url.clone() } else { format!("http://{}", a.url) };
-    let mut base = Url::parse(&raw).context("bad URL")?;
-    base.set_query(None);
-    base.set_fragment(None);
-    let http = net::client(ClientOpts { timeout: Duration::from_secs(a.timeout), pool: a.threads, proxy: a.proxy.as_deref(), follow: false })?;
-    let cx = Ctx { http, base: base.clone(), headers: Arc::new(net::parse_headers(&a.header)?) };
-    let mut rep = Report::new("web", base.as_str());
+    // Mistakes in the user's own files should show before the first request.
+    let own = a.checks.iter().map(|p| custom::load(p)).collect::<Result<Vec<_>>>()?.concat();
+    let (mut cx, start) = Ctx::new(a)?;
+    let mut rep = Report::new("web", &cx.url(&start));
+    let visit = until_stop(cx.visit(&start)).await;
+    rep.seconds = started.elapsed().as_secs_f64();
+    let Some(visit) = visit else { return Ok(rep) };
+    let visit = visit.with_context(|| format!("cannot reach {}", ui::clean(&cx.url(&start))))?;
 
-    let root = fetch(cx.req(Method::GET, "/"), CAP).await.with_context(|| format!("cannot reach {base}"))?;
-    let mut out = passive(&base, &root);
-    let pb = ui::bar((CHECKS.len() + DIRS.len()) as u64, "web checks");
-    let (paths, dirs, methods, cors, robots, error) = tokio::join!(
-        known_paths(&cx, a.threads, &pb), listings(&cx, &pb), methods(&cx), cors(&cx), robots(&cx), error_page(&cx)
-    );
-    pb.finish_and_clear();
-    for v in [paths, dirs, methods, cors, robots, error] { out.extend(v); }
+    ui::section(&ui::clean(&cx.url(&start)));
+    for h in &visit.hops {
+        let to = ui::short(&h.page.header("location"), 200);
+        println!("{}", ui::dim(&format!("{} {} {}", h.page.status, ui::short(&h.page.header("server"), 100), if to.is_empty() { h.page.title() } else { format!("-> {to}") })));
+    }
+    let first = visit.hops.first().map_or(0, |h| h.page.status);
+    cx.normal.store(first, Relaxed);
+    if let Some(last) = visit.hops.last() && last.to != cx.to && until_stop(cx.moved_to(&last.to)).await == Some(true) {
+        ui::info(&format!("everything here is redirected to {}, so the checks go there", ui::clean(&last.to.url())));
+        cx.to = last.to.clone();
+    }
+    let (found, missing) = passive::judge(&visit, &today(), &mut lock(&cx.techs));
+    *lock(&cx.findings) = found;
+    *lock(&cx.missing) = missing;
 
-    let mut seen = BTreeSet::new();
-    out.retain(|f| seen.insert((f.title.clone(), f.target.clone())));
+    let todo = paths::plan(&cx);
+    cx.bar = ui::bar((todo.len() + own.len() + 5) as u64, "web checks");
+    let cx = Arc::new(cx);
+    let mut set = tokio::task::JoinSet::new();
+    // Results are kept in `cx`, so all of this can simply be dropped on Ctrl-C.
+    macro_rules! go { ($cx:ident, $work:expr) => {{ let $cx = cx.clone(); set.spawn(async move { $work.await; $cx.bar.inc(1); }); }}; }
+    go!(cx, active::robots(&cx));
+    go!(cx, active::security_txt(&cx));
+    go!(cx, active::methods(&cx));
+    go!(cx, active::cors(&cx));
+    go!(cx, active::errors(&cx));
+    for t in todo { go!(cx, paths::check(&cx, t)); }
+    for c in own { go!(cx, custom::check(&cx, c)); }
+    until_stop(async {
+        while let Some(r) = set.join_next().await {
+            if let Err(e) = r && e.is_panic() { std::panic::resume_unwind(e.into_panic()); }
+        }
+        // A firewall that locks the scanner out midway makes everything after that look clean.
+        if matches!(first, 200..=399) && !cx.gone.load(Relaxed) && let Some(h) = visit.hops.first() {
+            let now = cx.send(&h.to, "GET", &start, &[]).await;
+            let what = match now { Ok(p) if p.status < 400 => return, Ok(p) => format!("answers {}", p.status), Err(e) => format!("no longer answers ({e})") };
+            cx.add(Finding::new(Info, "scan", "The scan was probably blocked", format!("At the end the start page {what}; before it was {first}. Later checks may have missed something."), "").fix("Allow the address of the scanner, or repeat the scan with a low --rate."));
+        }
+    }).await;
+    set.shutdown().await;
+    cx.bar.finish_and_clear();
+
+    let mut out = std::mem::take(&mut *lock(&cx.findings));
+    let techs = std::mem::take(&mut *lock(&cx.techs));
+    let day = today();
+    for (t, v) in &techs { if !v.is_empty() { out.extend(known::version_findings(t, v, &day, "")); } }
+    if !techs.is_empty() { out.push(Finding::new(Info, "tech", "Technologies", techs.iter().map(|(t, v)| format!("{t} {v}").trim().to_string()).collect::<Vec<_>>().join(", "), "")); }
+    let missing = std::mem::take(&mut *lock(&cx.missing));
+    if !missing.is_empty() { out.push(Finding::new(Info, "headers", "Optional hardening missing", missing.join(", "), "").fix("Worth adding where they fit; none of them is a weakness by itself.")); }
+    let lost = cx.lost.load(Relaxed);
+    if lost > 0 {
+        let why = format!("{lost} of {} requests got no answer, so something may be missing (last: {})", cx.asked.load(Relaxed), ui::short(&lock(&cx.last_error), 160));
+        ui::warn(&why);
+        out.push(Finding::new(Info, "scan", "Incomplete scan", why, ""));
+    }
+
+    let mut seen = HashSet::new();
+    out.retain(|f| seen.insert((f.title.clone(), f.target.clone(), f.detail.clone())));
+    // Tasks finish in any order; the report should not.
+    out.sort_by(|a, b| (&a.category, &a.title, &a.target, &a.detail).cmp(&(&b.category, &b.title, &b.target, &b.detail)));
     rep.findings = out;
+    rep.interrupted |= cx.gone.load(Relaxed);
     rep.sort();
-    ui::section(&ui::clean(base.as_str()));
-    println!("{}", ui::dim(&format!("{} {} {}", root.status, ui::clean(&root.header("server")), root.title())));
     for f in &rep.findings { println!("{}", f.show()); }
     rep.seconds = started.elapsed().as_secs_f64();
     println!();
-    ui::info(&format!("{} in {:.2}s", rep.summary(), rep.seconds));
+    ui::info(&format!("{}: {} requests in {:.2}s", rep.summary(), cx.pace.sent(), rep.seconds));
     Ok(rep)
 }
 
-fn passive(base: &Url, p: &Page) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let https = base.scheme() == "https";
-    let mut add = |s: Severity, c: &str, t: &str, d: &str| out.push(Finding::new(s, c, t, d, ""));
-
-    let csp = p.header("content-security-policy");
-    if csp.is_empty() { add(Low, "headers", "No Content-Security-Policy", "Injected scripts are not restricted by the browser."); }
-    else if csp.contains("'unsafe-inline'") && !csp.contains("nonce-") && !csp.contains("sha256-") { add(Low, "headers", "CSP allows 'unsafe-inline'", &csp); }
-    if p.header("x-frame-options").is_empty() && !csp.contains("frame-ancestors") { add(Low, "headers", "Page can be framed", "No X-Frame-Options or frame-ancestors (clickjacking)."); }
-    if !p.header("x-content-type-options").eq_ignore_ascii_case("nosniff") { add(Low, "headers", "No X-Content-Type-Options: nosniff", ""); }
-    if p.header("referrer-policy").is_empty() { add(Info, "headers", "No Referrer-Policy", ""); }
-    if https && p.header("strict-transport-security").is_empty() { add(Low, "headers", "No HSTS header", "Browsers may be downgraded to HTTP."); }
-    if !https {
-        let to_https = p.header("location").starts_with("https://");
-        if !to_https { add(Low, "transport", "Served over plain HTTP", "No redirect to HTTPS."); }
+/// Findings of one place, with the URL filled in.
+struct Out<'a> { list: Vec<Finding>, at: &'a str }
+impl Out<'_> {
+    fn add(&mut self, sev: Severity, category: &str, title: impl AsRef<str>, detail: impl AsRef<str>, fix: &str) {
+        let f = Finding::new(sev, category, title, detail, self.at);
+        self.list.push(if fix.is_empty() { f } else { f.fix(fix) });
     }
-
-    let server = p.header("server");
-    if !server.is_empty() {
-        let has_ver = !ver(&server).is_empty();
-        add(if has_ver { Low } else { Info }, "disclosure", if has_ver { "Server header reveals version" } else { "Server header" }, &server);
-        if let Some(v) = server.split("Apache/").nth(1).and_then(|s| s.split_whitespace().next()) && matches!(v, "2.4.49" | "2.4.50") {
-            add(Critical, "version", "Vulnerable Apache version", "Path traversal, CVE-2021-41773 / CVE-2021-42013.");
-        }
-    }
-    for h in ["x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator"] {
-        let v = p.header(h);
-        if v.is_empty() { continue; }
-        add(Low, "disclosure", &format!("{h} header"), &v);
-        if let Some(php) = v.split("PHP/").nth(1) && ver(php) < vec![8, 1] {
-            add(Medium, "version", "End-of-life PHP version", php);
-        }
-    }
-    static_ip(p, &mut add);
-
-    for c in p.headers.get_all("set-cookie") {
-        let c = String::from_utf8_lossy(c.as_bytes()).into_owned();
-        let name = c.split('=').next().unwrap_or("").to_string();
-        let attrs: Vec<String> = c.split(';').skip(1).map(|x| x.trim().to_lowercase()).collect();
-        let mut miss = Vec::new();
-        if !attrs.iter().any(|x| x == "httponly") { miss.push("HttpOnly"); }
-        if https && !attrs.iter().any(|x| x == "secure") { miss.push("Secure"); }
-        if !attrs.iter().any(|x| x.starts_with("samesite")) { miss.push("SameSite"); }
-        if !miss.is_empty() { add(Low, "cookies", &format!("Cookie {name} lacks {}", miss.join(", ")), ""); }
-    }
-
-    let mut tech = BTreeSet::new();
-    for (name, place, re) in TECH {
-        let hay = if *place == "body" { p.text() } else {
-            p.headers.get_all(*place).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).collect::<Vec<_>>().join("\n")
-        };
-        if !hay.is_empty() && regex::Regex::new(re).unwrap().is_match(&hay) { tech.insert(*name); }
-    }
-    if !tech.is_empty() { add(Info, "tech", "Technologies", &tech.into_iter().collect::<Vec<_>>().join(", ")); }
-
-    if let Some(c) = &p.cert {
-        if c.expired { add(Medium, "tls", "Certificate has expired", &c.not_after); }
-        if c.self_signed { add(Low, "tls", "Self-signed certificate", &c.subject); }
-        if !c.names.is_empty() { add(Info, "tls", "Certificate names", &c.names.join(", ")); }
-    }
-    out
-}
-
-fn static_ip(p: &Page, add: &mut impl FnMut(Severity, &str, &str, &str)) {
-    let re = regex::Regex::new(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b").unwrap();
-    for (k, v) in &p.headers {
-        if let Some(m) = re.find(&String::from_utf8_lossy(v.as_bytes())) {
-            add(Low, "disclosure", "Internal IP address in a header", &format!("{k}: {}", m.as_str()));
-        }
-    }
-}
-
-async fn known_paths(cx: &Ctx, threads: usize, pb: &indicatif::ProgressBar) -> Vec<Finding> {
-    let sem = Arc::new(tokio::sync::Semaphore::new(threads.max(1)));
-    // If a random path "matches" a pattern, that pattern means nothing on this server.
-    let junk = format!("/{:016x}", fastrand::u64(..));
-    let soft = fetch(cx.req(Method::GET, &junk), CAP).await.ok();
-    let soft = Arc::new(soft.filter(|p| p.status == 200).map(|p| p.body));
-    let mut set = tokio::task::JoinSet::new();
-    for &(path, sev, title, pat) in CHECKS {
-        let (cx, sem, pb, soft) = (cx.clone(), sem.clone(), pb.clone(), soft.clone());
-        set.spawn(async move {
-            let _p = sem.acquire().await;
-            let r = fetch(cx.req(Method::GET, path), CAP).await;
-            pb.inc(1);
-            let p = r.ok()?;
-            let re = Regex::new(pat).expect(pat);
-            // The Tomcat manager and WordPress XML-RPC announce themselves with 401 and 405.
-            let ok = p.status == 200 || (p.status == 401 && path == "/manager/html") || (p.status == 405 && path == "/xmlrpc.php");
-            if !ok || !re.is_match(&p.body) { return None; }
-            if let Some(b) = soft.as_ref() {
-                // A catch-all page may echo the path, so the path itself is no evidence.
-                let echo = Regex::new(&format!("(?i){}", regex::escape(path.trim_matches('/')))).expect("escaped");
-                if re.is_match(b) || !re.is_match(&echo.replace_all(&p.body, &b""[..])) { return None; }
-            }
-            let url = format!("{}{path}", cx.base.as_str().trim_end_matches('/'));
-            Some(Finding::new(sev, "exposure", title, format!("HTTP {}, {} bytes", p.status, p.size), url))
-        });
-    }
-    let mut out = Vec::new();
-    while let Some(r) = set.join_next().await { out.extend(r.ok().flatten()); }
-    out.sort_by(|a, b| a.target.cmp(&b.target));
-    out
-}
-
-async fn listings(cx: &Ctx, pb: &indicatif::ProgressBar) -> Vec<Finding> {
-    let re = Regex::new(r"(?i)<title>(Index of /|Directory listing for /)|\[To Parent Directory\]").unwrap();
-    let mut out = Vec::new();
-    for d in DIRS {
-        if let Ok(p) = fetch(cx.req(Method::GET, d), CAP).await && p.status == 200 && re.is_match(&p.body) {
-            out.push(Finding::new(Medium, "exposure", "Directory listing", "", format!("{}{d}", cx.base.as_str().trim_end_matches('/'))));
-        }
-        pb.inc(1);
-    }
-    out
-}
-
-async fn methods(cx: &Ctx) -> Vec<Finding> {
-    let mut out = Vec::new();
-    if let Ok(p) = fetch(cx.req(Method::OPTIONS, "/"), CAP).await {
-        let allow = p.header("allow") + "," + &p.header("public");
-        let risky: BTreeSet<_> = allow.split(',').map(str::trim).filter(|m| matches!(*m, "PUT" | "DELETE" | "PROPFIND" | "MKCOL" | "MOVE" | "COPY")).collect();
-        if !risky.is_empty() {
-            out.push(Finding::new(Low, "methods", "Server advertises write methods", risky.into_iter().collect::<Vec<_>>().join(", "), ""));
-        }
-    }
-    let mark = format!("{:016x}", fastrand::u64(..));
-    if let Ok(p) = fetch(cx.req(Method::TRACE, "/").header("X-Pincer", &mark), CAP).await && p.status == 200 && p.text().contains(&mark) {
-        out.push(Finding::new(Low, "methods", "TRACE is enabled", "Requests are echoed back (cross-site tracing).", ""));
-    }
-    out
-}
-
-async fn cors(cx: &Ctx) -> Vec<Finding> {
-    let origin = "https://pincer-cors-test.example";
-    let Ok(p) = fetch(cx.req(Method::GET, "/").header("Origin", origin), CAP).await else { return vec![] };
-    let creds = p.header("access-control-allow-credentials") == "true";
-    if p.header("access-control-allow-origin") != origin { return vec![]; }
-    vec![Finding::new(if creds { High } else { Low }, "cors", "CORS trusts any origin",
-        if creds { "Any site can read responses with the visitor's cookies." } else { "The Origin header is reflected, without credentials." }, "")]
-}
-
-async fn robots(cx: &Ctx) -> Vec<Finding> {
-    let Ok(p) = fetch(cx.req(Method::GET, "/robots.txt"), CAP).await else { return vec![] };
-    if p.status != 200 { return vec![]; }
-    let text = p.text();
-    let paths: BTreeSet<_> = text.lines()
-        .filter_map(|l| l.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("disallow"))
-        .map(|(_, v)| v.trim()).filter(|v| !v.is_empty() && *v != "/").collect();
-    if paths.is_empty() { return vec![]; }
-    vec![Finding::new(Info, "disclosure", "robots.txt lists paths", paths.into_iter().collect::<Vec<_>>().join(" "), "")]
-}
-
-async fn error_page(cx: &Ctx) -> Vec<Finding> {
-    let re = Regex::new(r"(?i)(Traceback \(most recent call last\)|at [\w.$]+\([\w]+\.java:\d+\)|Whoops, looks like|DEBUG = True|Stack trace:|Microsoft \.NET Framework Version)").unwrap();
-    let Ok(p) = fetch(cx.req(Method::GET, "/%27%22%3E%5B%5D%7B%7D?id[]=%00"), CAP).await else { return vec![] };
-    re.find(&p.body).map(|m| Finding::new(Medium, "disclosure", "Error pages leak internals", String::from_utf8_lossy(m.as_bytes()), "")).into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
-    fn patterns_compile() {
-        for c in super::CHECKS { regex::bytes::Regex::new(c.3).expect(c.0); }
-        for t in super::TECH { regex::Regex::new(t.2).expect(t.0); }
+    fn places() {
+        for (url, dir) in [("/", ""), ("/app", "/app"), ("/app/", "/app"), ("/app/index.php", "/app"), ("/index.php?x=/a.b/", ""), ("/a/view?id=1", "/a"), ("/a/?id=1", "/a")] { assert_eq!(directory(url), dir, "{url}"); }
+        assert!(same_site("www.a.example", "A.example") && !same_site("a.example", "b.a.example"));
+        let o = origin(&Url::parse("https://[::1]:8443/x").unwrap()).unwrap();
+        assert_eq!((o.url(), today().len()), ("https://[::1]:8443".into(), 10));
+        assert!(today().as_str() > "2026-01-01");
     }
 }

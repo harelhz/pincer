@@ -1,202 +1,223 @@
-//! Target and port parsing, HTTP client and small network helpers.
-use crate::report::Cert;
+//! Targets, ports and connections for every network tool.
+pub use crate::http::{ClientOpts, Page, UA, client, fetch, parse_headers};
+use crate::{stop, ui};
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Client, RequestBuilder, header::HeaderMap};
-use std::collections::{BTreeSet, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout};
 
-pub const UA: &str = concat!("pincer/", env!("CARGO_PKG_VERSION"));
-const MAX_HOSTS: u64 = 65_536;
+mod ports;
+mod tls;
+#[cfg(windows)]
+mod windows;
 
-#[derive(Clone, Debug)]
-pub struct Target { pub ip: IpAddr, pub name: Option<String> }
+pub use ports::{QUICK, likely_first, parse_ports, top};
+pub use tls::{Hello, cert, hello, host_name, tls_connect};
 
-/// Accepts IPs, hostnames, CIDR blocks, last-octet ranges and `@file` lists.
-pub async fn parse_targets(specs: &[String]) -> Result<Vec<Target>> {
-    let mut list = Vec::new();
-    for s in specs {
-        if let Some(f) = s.strip_prefix('@') {
-            let text = std::fs::read_to_string(f).with_context(|| format!("cannot read {f}"))?;
-            list.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from));
-        } else {
-            list.push(s.clone());
+const MAX_HOSTS: usize = 65_536;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub ip: IpAddr,
+    /// Interface of a link-local IPv6 address, which means nothing without it.
+    pub scope: u32,
+    pub name: Option<String>,
+}
+
+impl Target {
+    pub fn addr(&self, port: u16) -> SocketAddr {
+        match self.ip {
+            IpAddr::V6(ip) => SocketAddrV6::new(ip, port, 0, self.scope).into(),
+            IpAddr::V4(ip) => (ip, port).into(),
         }
     }
+}
+
+/// Consecutive addresses, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Block { first: IpAddr, last: IpAddr }
+
+impl Block {
+    fn holds(&self, ip: IpAddr) -> bool { self.first.is_ipv4() == ip.is_ipv4() && self.first <= ip && ip <= self.last }
+
+    fn ips(&self) -> Result<Vec<IpAddr>> {
+        let (a, b, v4) = (number(self.first), number(self.last), self.first.is_ipv4());
+        if b - a >= MAX_HOSTS as u128 { bail!("too many addresses, the limit is {MAX_HOSTS}"); }
+        Ok((a..=b).map(|n| if v4 { Ipv4Addr::from(n as u32).into() } else { Ipv6Addr::from(n).into() }).collect())
+    }
+}
+
+fn number(ip: IpAddr) -> u128 { match ip { IpAddr::V4(i) => u32::from(i).into(), IpAddr::V6(i) => i.into() } }
+
+/// Parse an address. `::ffff:10.0.0.1` is another way to write 10.0.0.1, and must not slip past --exclude as one.
+fn address(s: &str) -> Option<IpAddr> { s.parse().ok().map(|ip: IpAddr| ip.to_canonical()) }
+
+/// An address, `10.0.0.0/24`, `10.0.0.1-50` or `10.0.0.1-10.0.1.9`. `None` means that it must be a name.
+fn block(s: &str) -> Result<Option<Block>> {
+    if let Some(ip) = address(s) { return Ok(Some(Block { first: ip, last: ip })); }
+    if let Some((base, bits)) = s.split_once('/') {
+        let base: IpAddr = base.parse().map_err(|_| anyhow!("{s}: only addresses can have a prefix length"))?;
+        let width = if base.is_ipv4() { 32 } else { 128 };
+        let bits: u32 = bits.parse().ok().filter(|b| *b <= width).ok_or_else(|| anyhow!("{s}: bad prefix length"))?;
+        let host = u128::MAX.checked_shr(128 - width + bits).unwrap_or(0);
+        let (a, b) = (number(base) & !host, number(base) | host);
+        let ip = |n: u128| -> IpAddr { if width == 32 { Ipv4Addr::from(n as u32).into() } else { Ipv6Addr::from(n).into() } };
+        return Ok(Some(Block { first: ip(a), last: ip(b) }));
+    }
+    // A name can have a dash too, so the first part has to be an address.
+    let Some((first, end)) = s.split_once('-').and_then(|(a, b)| Some((address(a)?, b))) else { return Ok(None) };
+    let last = match (first, end.parse::<u8>()) {
+        (IpAddr::V4(f), Ok(n)) => { let [a, b, c, _] = f.octets(); Ipv4Addr::new(a, b, c, n).into() }
+        _ => address(end).filter(|l| l.is_ipv4() == first.is_ipv4()).ok_or_else(|| anyhow!("{s}: bad range"))?,
+    };
+    if last < first { bail!("{s}: range is backwards"); }
+    Ok(Some(Block { first, last }))
+}
+
+fn expand(s: &str) -> Result<Option<Vec<IpAddr>>> {
+    let Some(b) = block(s)? else { return Ok(None) };
+    let mut ips = b.ips().with_context(|| s.to_string())?;
+    // Leave out the network and broadcast addresses where they exist.
+    if s.contains('/') && b.first.is_ipv4() && ips.len() > 2 { ips.pop(); ips.remove(0); }
+    Ok(Some(ips))
+}
+
+/// All addresses of a name, IPv4 first.
+async fn resolve(name: &str) -> Result<Vec<SocketAddr>> {
+    // Nothing can cancel the system's lookup. On a thread of its own, it at least does not hold up the exit.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let host = name.to_string();
+    std::thread::Builder::new().spawn(move || { let _ = tx.send((host.as_str(), 0).to_socket_addrs().map(Vec::from_iter)); })?;
+    let mut a = tokio::select! {
+        r = timeout(Duration::from_secs(15), rx) => r.map_err(|_| anyhow!("the resolver does not answer"))???,
+        _ = stop::wait() => bail!("stopped"),
+    };
+    a.sort_by_key(SocketAddr::is_ipv6);
+    if a.is_empty() { bail!("it has no address"); }
+    Ok(a)
+}
+
+/// Read `@file` lists: any number of targets per line, comments start with `#`.
+fn specs(args: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for s in &list {
-        if let Some(ips) = expand(s)? {
-            out.extend(ips.into_iter().map(|ip| Target { ip, name: None }));
+    for s in args {
+        let Some(f) = s.strip_prefix('@') else { out.push(s.trim().to_string()); continue };
+        let text = std::fs::read(f).with_context(|| format!("cannot read {f}"))?;
+        let text = String::from_utf8_lossy(&text);
+        out.extend(text.trim_start_matches('\u{feff}').lines().flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace()).map(String::from));
+    }
+    Ok(out)
+}
+
+/// Accepts IPs, hostnames, CIDR blocks, ranges and `@file` lists.
+pub async fn parse_targets(args: &[String]) -> Result<Vec<Target>> {
+    // By position in the list, because names are looked up at the same time.
+    let mut found: BTreeMap<usize, Vec<Target>> = BTreeMap::new();
+    let (mut names, sem, mut total) = (tokio::task::JoinSet::new(), Arc::new(Semaphore::new(32)), 0);
+    for (i, s) in specs(args)?.into_iter().enumerate() {
+        if let Some(ips) = expand(&s)? {
+            total += ips.len();
+            found.insert(i, ips.into_iter().map(|ip| Target { ip, scope: 0, name: None }).collect());
         } else {
-            let mut addrs: Vec<IpAddr> = tokio::net::lookup_host((s.as_str(), 0))
-                .await.with_context(|| format!("cannot resolve {s}"))?.map(|a| a.ip()).collect();
-            addrs.sort_by_key(|a| a.is_ipv6());
-            let ip = *addrs.first().ok_or_else(|| anyhow!("no address for {s}"))?;
-            out.push(Target { ip, name: Some(s.clone()) });
+            total += 1;
+            let sem = sem.clone();
+            names.spawn(async move { let _p = sem.acquire().await; (i, resolve(&s).await, s) });
         }
-        if out.len() as u64 > MAX_HOSTS { bail!("too many hosts (limit {MAX_HOSTS})"); }
+        if total > MAX_HOSTS { bail!("too many hosts (limit {MAX_HOSTS})"); }
+    }
+    while let Some(r) = names.join_next().await {
+        match r {
+            Ok((i, Ok(a), name)) => if let Some(a) = a.first() {
+                let scope = if let SocketAddr::V6(a) = a { a.scope_id() } else { 0 };
+                // "fe80::1%eth0" is an address, not a name to put into URLs and Host headers.
+                found.insert(i, vec![Target { ip: a.ip().to_canonical(), scope, name: (!name.contains('%')).then_some(name) }]);
+            },
+            // One stale name must not stop the scan of everything else.
+            Ok((_, Err(e), name)) => ui::warn(&format!("skipping {}: {}", ui::clean(&name), ui::clean(&format!("{e:#}")))),
+            Err(_) => {}
+        }
     }
     let mut seen = HashSet::new();
-    out.retain(|t| seen.insert(t.ip));
+    let out: Vec<_> = found.into_values().flatten().filter(|t| seen.insert((t.ip, t.scope))).collect();
     if out.is_empty() { bail!("no targets"); }
     Ok(out)
 }
 
-fn expand(s: &str) -> Result<Option<Vec<IpAddr>>> {
-    if let Ok(ip) = s.parse() { return Ok(Some(vec![ip])); }
-    if let Some((base, bits)) = s.split_once('/') {
-        let Ok(base) = base.parse::<Ipv4Addr>() else { bail!("{s}: only IPv4 CIDR blocks are supported") };
-        let bits: u32 = bits.parse().ok().filter(|b| *b <= 32).ok_or_else(|| anyhow!("{s}: bad prefix"))?;
-        let n = 1u64 << (32 - bits);
-        if n > MAX_HOSTS { bail!("{s}: too large, use /16 or smaller"); }
-        let net = u64::from(u32::from(base)) & !(n - 1);
-        // Leave out the network and broadcast addresses where they exist.
-        let (a, b) = if n > 2 { (1, n - 1) } else { (0, n) };
-        return Ok(Some((a..b).map(|i| Ipv4Addr::from((net + i) as u32).into()).collect()));
+/// What must not be touched, in the same syntax as targets.
+#[derive(Default, Debug)]
+pub struct Exclude { blocks: Vec<Block>, names: Vec<String> }
+
+impl Exclude {
+    pub async fn new(args: &[String]) -> Result<Self> {
+        let mut x = Self::default();
+        let split: Vec<String> = args.iter().flat_map(|a| a.split(',')).map(String::from).collect();
+        for s in specs(&split)?.into_iter().filter(|s| !s.is_empty()) {
+            if let Some(b) = block(&s)? { x.blocks.push(b); continue; }
+            // Going on without knowing what to spare could hit the one host that is off limits.
+            let all = resolve(&s).await.with_context(|| format!("cannot resolve {s}, which is to be excluded"))?;
+            x.blocks.extend(all.iter().map(|a| a.ip().to_canonical()).map(|ip| Block { first: ip, last: ip }));
+            x.names.push(s.to_lowercase());
+        }
+        Ok(x)
     }
-    if let Some((base, end)) = s.split_once('-')
-        && let (Ok(base), Ok(end)) = (base.parse::<Ipv4Addr>(), end.parse::<u8>())
-    {
-        let o = base.octets();
-        if end < o[3] { bail!("{s}: range is backwards"); }
-        return Ok(Some((o[3]..=end).map(|x| Ipv4Addr::new(o[0], o[1], o[2], x).into()).collect()));
+    pub fn holds(&self, t: &Target) -> bool {
+        self.blocks.iter().any(|b| b.holds(t.ip)) || t.name.as_ref().is_some_and(|n| self.names.contains(&n.to_lowercase()))
     }
-    Ok(None)
 }
 
-pub const QUICK: &[u16] = &[
-    21, 22, 23, 25, 53, 80, 81, 88, 110, 111, 135, 139, 143, 161, 389, 443, 445, 464, 465, 500, 512, 513, 514, 515,
-    548, 554, 587, 593, 623, 631, 636, 873, 902, 993, 995, 1080, 1099, 1194, 1433, 1521, 1723, 1883, 2049, 2121, 2181,
-    2222, 2375, 2376, 2379, 3000, 3128, 3268, 3269, 3306, 3389, 3632, 4369, 4444, 4848, 5000, 5060, 5432, 5555, 5601,
-    5672, 5900, 5901, 5984, 5985, 5986, 6000, 6379, 6443, 6667, 7001, 8000, 8008, 8009, 8080, 8081, 8086, 8088, 8089,
-    8161, 8443, 8500, 8834, 8888, 9000, 9001, 9042, 9090, 9092, 9100, 9200, 9300, 9389, 9418, 9999, 10000, 10250, 11211,
-    15672, 27017, 47001, 49152, 49153, 49154, 49155, 50000, 50070, 61616,
-];
-const HIGH: &[u16] = &[
-    1025, 1026, 1027, 1028, 1110, 1200, 1234, 1311, 1337, 1434, 1494, 1500, 1604, 1720, 1755, 1812, 1900, 1935, 2000,
-    2001, 2048, 2082, 2083, 2086, 2087, 2095, 2096, 2100, 2200, 2301, 2380, 2381, 2404, 2483, 2525, 2601, 2628, 2947,
-    3001, 3050, 3260, 3299, 3300, 3310, 3333, 3478, 3541, 3690, 3780, 3790, 4000, 4040, 4070, 4100, 4125, 4200, 4242,
-    4443, 4500, 4505, 4506, 4567, 4711, 4730, 4786, 4840, 4899, 5001, 5009, 5038, 5050, 5051, 5061, 5080, 5101, 5190,
-    5222, 5269, 5280, 5353, 5357, 5433, 5500, 5550, 5560, 5631, 5666, 5671, 5800, 5801, 5858, 5938, 5988, 5989, 6001,
-    6066, 6082, 6129, 6262, 6380, 6405, 6480, 6481, 6500, 6543, 6646, 6666, 6697, 6789, 6881, 7000, 7002, 7070, 7071,
-    7077, 7080, 7100, 7180, 7199, 7443, 7474, 7547, 7548, 7657, 7687, 7777, 7779, 8001, 8002, 8003, 8005, 8006, 8010,
-    8020, 8042, 8069, 8082, 8083, 8084, 8085, 8087, 8090, 8091, 8098, 8099, 8100, 8112, 8118, 8123, 8126, 8139, 8140,
-    8172, 8180, 8181, 8200, 8222, 8243, 8280, 8291, 8300, 8333, 8334, 8400, 8448, 8480, 8501, 8545, 8649, 8686, 8787,
-    8800, 8812, 8880, 8883, 8889, 8983, 9002, 9003, 9009, 9010, 9043, 9060, 9080, 9091, 9093, 9094, 9110, 9111, 9151,
-    9160, 9191, 9443, 9500, 9502, 9595, 9600, 9617, 9695, 9876, 9943, 9944, 9981, 9998, 10001, 10050, 10051, 10255,
-    10443, 11000, 11111, 11210, 12000, 12345, 13579, 14147, 16010, 16379, 16992, 16993, 17500, 18080, 18091, 19150,
-    20000, 20547, 22222, 23023, 25565, 25672, 27018, 27019, 28017, 31337, 32400, 32764, 32768, 33060, 34567, 37777,
-    40000, 41795, 44818, 45100, 47808, 49156, 49157, 49158, 49664, 49665, 49666, 49667, 49668, 49669, 49670, 50030,
-    50060, 50075, 50090, 51106, 51413, 52869, 54321, 55553, 55555, 60000, 60010, 60030, 62078, 64738, 65000,
-];
+/// Decides when the next connection may start.
+///
+/// Starting everything at once overflows the queue of the slowest link on the way and the lost
+/// packets look like firewalled ports. So the supply is small and refills at a modest pace, and every
+/// answer, proof that the path keeps up, allows one more. With a fixed rate only the clock counts.
+pub struct Gate { permits: Semaphore, fixed: bool }
 
-pub fn parse_ports(spec: &str) -> Result<Vec<u16>> {
-    let mut set = BTreeSet::new();
-    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        match part {
-            "quick" => set.extend(QUICK),
-            "common" => { set.extend(1..=1024); set.extend(QUICK); set.extend(HIGH); }
-            "all" | "-" => set.extend(1..=65535),
-            _ => {
-                let num = |s: &str, d: u16| -> Result<u16> {
-                    if s.is_empty() { return Ok(d); }
-                    s.parse().ok().filter(|p| *p > 0).ok_or_else(|| anyhow!("bad port {s:?}"))
-                };
-                let (a, b) = match part.split_once('-') {
-                    Some((a, b)) => (num(a, 1)?, num(b, 65535)?),
-                    None => { let p = num(part, 0)?; (p, p) }
-                };
-                if a > b { bail!("bad port range {part}"); }
-                set.extend(a..=b);
+impl Gate {
+    pub fn new(rate: Option<u32>, concurrency: usize) -> Arc<Self> {
+        let per_sec = rate.map_or((concurrency * 4).clamp(5_000, 1_000_000) as f64, |r| f64::from(r.max(1)));
+        // What may pile up while nobody asks. It must cover the time between two refills.
+        let burst = if rate.is_some() { (per_sec * 0.02).ceil() as usize } else { 128.max((per_sec * 0.02) as usize) };
+        let gate = Arc::new(Self { permits: Semaphore::new(burst), fixed: rate.is_some() });
+        let weak = Arc::downgrade(&gate);
+        tokio::spawn(async move {
+            let (mut last, mut due) = (Instant::now(), 0.0);
+            loop {
+                sleep(Duration::from_secs_f64((1.0 / per_sec).clamp(0.002, 1.0))).await;
+                let Some(g) = weak.upgrade() else { return };
+                let now = Instant::now();
+                due += (now - last).as_secs_f64() * per_sec;
+                last = now;
+                let n = due as usize;
+                due -= n as f64;
+                g.permits.add_permits(n.min(burst.saturating_sub(g.permits.available_permits())));
             }
-        }
+        });
+        gate
     }
-    if set.is_empty() { bail!("no ports in {spec:?}"); }
-    Ok(set.into_iter().collect())
+    /// Wait for a turn.
+    pub async fn pass(&self) { if let Ok(p) = self.permits.acquire().await { p.forget(); } }
+    /// Something came back.
+    pub fn answered(&self) { if !self.fixed && self.permits.available_permits() < 1024 { self.permits.add_permits(1); } }
 }
 
-pub struct ClientOpts<'a> { pub timeout: Duration, pub follow: bool, pub pool: usize, pub proxy: Option<&'a str> }
-
-impl Default for ClientOpts<'_> {
-    fn default() -> Self { Self { timeout: Duration::from_secs(8), follow: false, pool: 32, proxy: None } }
+/// Start a TCP connection to exactly this address.
+pub async fn dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let s = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    #[cfg(windows)]
+    windows::fail_fast(&s);
+    s.connect(addr).await
 }
 
-pub fn client(o: ClientOpts) -> Result<Client> {
-    let mut b = Client::builder()
-        .user_agent(UA)
-        // Test targets routinely have self-signed certificates.
-        .danger_accept_invalid_certs(true)
-        .tls_info(true)
-        .http1_only()
-        .tcp_nodelay(true)
-        .timeout(o.timeout)
-        .connect_timeout(o.timeout)
-        .pool_max_idle_per_host(o.pool)
-        .redirect(if o.follow { reqwest::redirect::Policy::limited(5) } else { reqwest::redirect::Policy::none() });
-    b = match o.proxy { Some(p) => b.proxy(reqwest::Proxy::all(p)?), None => b.no_proxy() };
-    Ok(b.build()?)
-}
-
-pub fn parse_headers(list: &[String]) -> Result<Vec<(String, String)>> {
-    list.iter()
-        .map(|h| h.split_once(':').map(|(k, v)| (k.trim().into(), v.trim().into()))
-            .ok_or_else(|| anyhow!("header must look like 'Name: value', got {h:?}")))
-        .collect()
-}
-
-pub struct Page {
-    pub status: u16,
-    pub headers: HeaderMap,
-    pub body: Vec<u8>,
-    pub size: u64,
-    pub cert: Option<Cert>,
-}
-
-impl Page {
-    pub fn header(&self, k: &str) -> String {
-        self.headers.get(k).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default()
-    }
-    pub fn text(&self) -> String { String::from_utf8_lossy(&self.body).into_owned() }
-    pub fn title(&self) -> String {
-        use std::sync::LazyLock;
-        static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title").unwrap());
-        RE.captures(&self.text()).map(|c| crate::ui::short(&c[1], 80)).unwrap_or_default()
-    }
-}
-
-/// Send a request, keeping at most `cap` bytes of the body.
-pub async fn fetch(req: RequestBuilder, cap: usize) -> reqwest::Result<Page> {
-    let mut r = req.send().await?;
-    let declared = r.content_length();
-    let cert = r.extensions().get::<reqwest::tls::TlsInfo>().and_then(|t| t.peer_certificate()).and_then(parse_cert);
-    let (status, headers) = (r.status().as_u16(), r.headers().clone());
-    let mut body = Vec::new();
-    let mut cut = false;
-    while let Some(c) = r.chunk().await? {
-        let room = cap - body.len();
-        if c.len() > room { body.extend_from_slice(&c[..room]); cut = true; break; }
-        body.extend_from_slice(&c);
-    }
-    let size = if cut { declared.unwrap_or(body.len() as u64) } else { body.len() as u64 };
-    Ok(Page { status, headers, body, size, cert })
-}
-
-fn parse_cert(der: &[u8]) -> Option<Cert> {
-    use x509_parser::prelude::*;
-    let (_, c) = X509Certificate::from_der(der).ok()?;
-    let mut names = Vec::new();
-    if let Ok(Some(san)) = c.subject_alternative_name() {
-        for n in &san.value.general_names {
-            if let GeneralName::DNSName(d) = n { names.push(crate::ui::clean(d)); }
-        }
-    }
-    let subject = crate::ui::clean(&c.subject().to_string());
-    let issuer = crate::ui::clean(&c.issuer().to_string());
-    Some(Cert {
-        self_signed: subject == issuer, subject, issuer, names,
-        not_after: c.validity().not_after.to_string(),
-        expired: c.validity().not_after < ASN1Time::now(),
-    })
+/// The time to give a connection that the user limited to `wait`.
+pub fn patience(wait: Duration) -> Duration {
+    // Windows reports a refused port only after two seconds unless told otherwise.
+    #[cfg(windows)]
+    if !windows::fails_fast() { return wait.max(Duration::from_millis(2500)); }
+    wait
 }
 
 /// Raise the open-file limit and return how many sockets can safely be in flight.
@@ -217,18 +238,49 @@ pub fn socket_budget(want: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn ports() {
-        assert_eq!(parse_ports("80,22,80,100-102").unwrap(), [22, 80, 100, 101, 102]);
-        assert_eq!(parse_ports("all").unwrap().len(), 65535);
-        assert_eq!(parse_ports("65530-").unwrap().len(), 6);
-        for bad in ["0", "70000", "9-3", "x", ""] { assert!(parse_ports(bad).is_err(), "{bad}"); }
-    }
+    fn strings(s: &[&str]) -> Vec<String> { s.iter().map(|s| s.to_string()).collect() }
+
     #[test]
     fn hosts() {
         let n = |s: &str| expand(s).unwrap().unwrap().len();
         assert_eq!((n("10.0.0.0/24"), n("10.0.0.0/31"), n("10.0.0.1/32"), n("10.0.0.5-9")), (254, 2, 1, 5));
+        assert_eq!((n("10.0.0.250-10.0.1.4"), n("fd00::/120"), n("fd00::1-fd00::5"), n("10.0.0.0/16")), (11, 256, 5, 65_534));
         assert_eq!(expand("10.0.0.77/30").unwrap().unwrap()[0].to_string(), "10.0.0.77");
-        assert!(expand("10.0.0.0/8").is_err() && expand("example-1.com").unwrap().is_none());
+        assert!(expand("10.0.0.0/8").is_err() && expand("example-1.com").unwrap().is_none() && expand("::/0").is_err());
+        for bad in ["10.0.0.9-3", "10.0.0.0/33", "a.b/24", "10.0.0.1-x", "10.0.0.1-::1"] { assert!(expand(bad).is_err(), "{bad}"); }
+    }
+
+    #[tokio::test]
+    async fn a_dead_name_does_not_stop_the_rest() {
+        let f = std::env::temp_dir().join(format!("pincer-hosts-{}.txt", std::process::id()));
+        std::fs::write(&f, "# lab\n127.0.0.9 127.0.0.8 # two\n\nno-such-host.invalid\n127.0.0.9\n").unwrap();
+        let t = parse_targets(&[format!("@{}", f.display())]).await.unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(t.iter().map(|t| t.ip.to_string()).collect::<Vec<_>>(), ["127.0.0.9", "127.0.0.8"]);
+        assert!(parse_targets(&strings(&["no-such-host.invalid"])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn excludes() {
+        let x = Exclude::new(&strings(&["10.0.0.0/8,192.168.1.5", "fd00::/16"])).await.unwrap();
+        let t = |s: &str| Target { ip: s.parse().unwrap(), scope: 0, name: None };
+        assert!(x.holds(&t("10.0.0.0")) && x.holds(&t("10.255.255.255")) && x.holds(&t("192.168.1.5")) && x.holds(&t("fd00::9")));
+        assert_eq!(expand("::ffff:10.0.0.7").unwrap().unwrap(), [t("10.0.0.7").ip]);
+        assert!(!x.holds(&t("11.0.0.0")) && !x.holds(&t("192.168.1.6")) && !x.holds(&t("::a00:1")));
+        assert!(Exclude::new(&strings(&["no-such-host.invalid"])).await.is_err());
+    }
+
+    #[test]
+    fn link_local_keeps_its_interface() {
+        let t = Target { ip: "fe80::1".parse().unwrap(), scope: 3, name: None };
+        assert!(matches!(t.addr(80), SocketAddr::V6(a) if a.scope_id() == 3));
+    }
+
+    #[tokio::test]
+    async fn a_fixed_rate_is_kept() {
+        let (g, t) = (Gate::new(Some(200), 1500), Instant::now());
+        for _ in 0..60 { g.pass().await; g.answered(); }
+        let ms = t.elapsed().as_millis();
+        assert!((250..900).contains(&ms), "60 at 200/s took {ms} ms");
     }
 }

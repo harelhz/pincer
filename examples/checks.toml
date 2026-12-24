@@ -1,0 +1,56 @@
+# Your own checks for `pincer web URL --checks examples/checks.toml`.
+#
+# Every [[check]] asks for one path below the target URL and becomes a finding
+# if all of its conditions are true. A check that a made-up path fulfils as well
+# is left out, so servers that answer everything cause no false alarms.
+#
+#   path       required, starts with /
+#   title      required, the title of the finding
+#   severity   required: info, low, medium, high or critical
+#   status     list of HTTP statuses; without it only 200 counts
+#   body       regex the page must match
+#   not_body   regex the page must not match
+#   header     name and regex of a header the answer must have
+#   fix        advice for the report
+#
+# At least one of status, body, not_body and header is needed. Regexes use the
+# syntax of https://docs.rs/regex: (?i) ignores case, (?m) lets ^ match at every
+# line. Single quotes keep backslashes as they are.
+
+[[check]]
+path = "/internal/health"
+title = "Internal health page is public"
+severity = "medium"
+status = [200]
+body = '"database"\s*:'
+fix = "Allow this page for the monitoring system only."
+
+[[check]]
+path = "/export/customers.csv"
+title = "Customer export is public"
+severity = "critical"
+body = '(?i)^id[;,]name[;,]'
+fix = "Delete the export and create it on demand, behind the login."
+
+# Any page there that is not the login form means that the login is missing.
+[[check]]
+path = "/backoffice/"
+title = "Back office without a login"
+severity = "high"
+status = [200]
+not_body = '(?i)type="password"'
+
+# With path "/" a check is about the whole server.
+[[check]]
+path = "/"
+title = "Staging server"
+severity = "info"
+status = [200, 302, 401]
+header = { name = "X-Environment", regex = '(?i)^(staging|test|dev)' }
+
+[[check]]
+path = "/old/index.php"
+title = "Old version of the site still online"
+severity = "low"
+status = [200, 301, 302]
+fix = "Remove the old version."

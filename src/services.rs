@@ -1,282 +1,429 @@
-//! Service and version detection for open TCP ports.
-use crate::net::{Page, fetch};
-use crate::report::{Finding, Service, Severity, ver};
-use crate::ui::{clean, short};
-use regex::bytes::Regex;
+//! Service and version detection for open ports.
+use crate::net::{self, Gate, Hello};
+use crate::report::Service;
+use crate::stop;
 use std::net::SocketAddr;
-use std::sync::LazyLock;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-type Sig = (&'static str, &'static str, Regex);
+mod page;
+mod probes;
+mod read;
+mod sigs;
+pub mod udp;
+mod vulns;
 
-/// (service, product, pattern). Group 1 is the version, group 2 is extra info.
-static SIGS: LazyLock<Vec<Sig>> = LazyLock::new(|| {
-    [
-        ("ssh", "OpenSSH", r"^SSH-[\d.]+-OpenSSH[_-]([\w.]+)[ ]*([^\r\n]*)"),
-        ("ssh", "Dropbear", r"^SSH-[\d.]+-dropbear_?([\w.]*)"),
-        ("ssh", "", r"^SSH-[\d.]+-([^\r\n]+)"),
-        ("ftp", "vsftpd", r"^220[ -].*?vsFTPd ([\d.]+)"),
-        ("ftp", "ProFTPD", r"^220[ -].*?ProFTPD ([\w.]+)"),
-        ("ftp", "Pure-FTPd", r"^220[ -].*?Pure-FTPd"),
-        ("ftp", "FileZilla", r"^220[ -].*?FileZilla Server ?(?:version )?([\d.]*)"),
-        ("ftp", "Microsoft ftpd", r"^220[ -].*?Microsoft FTP"),
-        ("smtp", "Postfix", r"^220[ -][^\r\n]*Postfix"),
-        ("smtp", "Exim", r"^220[ -][^\r\n]*Exim ([\d.]+)"),
-        ("smtp", "Sendmail", r"^220[ -][^\r\n]*Sendmail ([\w./]+)"),
-        ("smtp", "", r"^220[ -][^\r\n]*SMTP()([^\r\n]*)"),
-        ("ftp", "", r"(?i)^220[ -][^\r\n]*FTP()([^\r\n]*)"),
-        ("pop3", "Dovecot", r"^\+OK[^\r\n]*Dovecot"),
-        ("pop3", "", r"^\+OK()([^\r\n]*)"),
-        ("imap", "Dovecot", r"^\* OK[^\r\n]*Dovecot"),
-        ("imap", "", r"^\* OK()([^\r\n]*)"),
-        ("mysql", "MariaDB", r"(?s-u)^.\x00\x00\x00\x0a(?:5\.5\.5-)?([\d.]+)-MariaDB"),
-        ("mysql", "MySQL", r"(?s-u)^.\x00\x00\x00\x0a([\d.]+[^\x00]*)\x00"),
-        ("mysql", "MySQL/MariaDB", r"(?s-u)^.\x00\x00\x00\xff()..(?:#HY000)?([\x20-\x7e]+)"),
-        ("vnc", "", r"^RFB (\d+\.\d+)"),
-        ("rsync", "", r"^@RSYNCD: ([\d.]+)"),
-        ("telnet", "", r"(?-u)^\xff[\xfb-\xfe]"),
-        ("redis", "Redis", r"^(?:-ERR|\+PONG|-NOAUTH|-DENIED)"),
-        ("memcached", "Memcached", r"^VERSION ([\w.]+)"),
-        ("memcached", "Memcached", r"^ERROR\r\n"),
-        ("ms-wbt-server", "Remote Desktop", r"(?s-u)^\x03\x00\x00.\x0e\xd0"),
-        ("microsoft-ds", "SMB (v1 enabled)", r"(?s-u)^\x00...\xffSMB"),
-        ("microsoft-ds", "SMB 2+", r"(?s-u)^\x00...\xfeSMB"),
-        ("postgresql", "PostgreSQL", r"^[SN]$"),
-        ("postgresql", "PostgreSQL", r"(?s-u)^E\x00\x00..S(?:FATAL|ERROR)"),
-    ]
-    .into_iter()
-    .map(|(n, p, r)| (n, p, Regex::new(r).expect(r)))
-    .collect()
-});
-
-const RDP: &[u8] = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00";
-const PG_SSL: &[u8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f";
-/// SMB1 negotiate offering both NT LM 0.12 and SMB 2.x dialects.
-const SMB: &[u8] = b"\x00\x00\x00\x45\xffSMB\x72\x00\x00\x00\x00\x18\x01\x28\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
-\xff\xff\xff\xfe\x00\x00\x00\x00\x00\x22\x00\x02NT LM 0.12\x00\x02SMB 2.002\x00\x02SMB 2.???\x00";
+use page::Page;
+use probes::PROBES;
+pub use vulns::findings;
 
 /// Conventional service name for a port, used until detection says otherwise.
 pub fn guess(port: u16) -> &'static str {
     match port {
         21 | 2121 => "ftp", 22 | 2222 => "ssh", 23 => "telnet", 25 | 587 | 2525 => "smtp", 53 => "domain", 67 => "dhcps",
-        69 => "tftp", 79 => "finger", 80 | 81 | 8000 | 8008 | 8080 | 8081 | 8888 => "http", 88 => "kerberos", 110 => "pop3",
-        111 => "rpcbind", 123 => "ntp", 135 => "msrpc", 137 => "netbios-ns", 139 => "netbios-ssn", 143 => "imap",
+        69 => "tftp", 70 => "gopher", 79 => "finger", 80 | 81 | 8000 | 8008 | 8080 | 8081 | 8888 => "http", 88 => "kerberos", 110 => "pop3",
+        111 => "rpcbind", 113 => "ident", 119 => "nntp", 123 => "ntp", 135 => "msrpc", 137 => "netbios-ns", 139 => "netbios-ssn", 143 => "imap",
         161 => "snmp", 389 => "ldap", 443 | 8443 | 9443 | 4443 | 10443 => "https", 445 => "microsoft-ds", 464 => "kpasswd",
-        465 => "smtps", 500 => "isakmp", 512 => "exec", 513 => "login", 514 => "shell", 548 => "afp", 554 => "rtsp",
-        593 => "http-rpc-epmap", 623 => "ipmi", 631 => "ipp", 636 => "ldaps", 873 => "rsync", 902 => "vmware-auth",
+        465 => "smtps", 500 => "isakmp", 512 => "exec", 513 => "login", 514 => "shell", 515 => "printer", 548 => "afp", 554 => "rtsp",
+        593 => "http-rpc-epmap", 623 => "ipmi", 631 => "ipp", 636 => "ldaps", 873 => "rsync", 902 => "vmware-auth", 990 => "ftps",
         993 => "imaps", 995 => "pop3s", 1080 => "socks", 1099 => "java-rmi", 1433 => "ms-sql", 1521 => "oracle",
         1723 => "pptp", 1883 => "mqtt", 1900 => "ssdp", 2049 => "nfs", 2181 => "zookeeper", 2375 => "docker",
-        2376 => "docker-tls", 2379 => "etcd", 3128 => "squid", 3268 => "globalcat-ldap", 3306 => "mysql",
-        3389 => "ms-wbt-server", 3632 => "distccd", 4369 => "epmd", 5060 => "sip", 5353 => "mdns", 5432 => "postgresql",
-        5555 => "adb", 5672 => "amqp", 5900 | 5901 => "vnc", 5985 => "winrm", 5986 => "winrm-ssl", 6000 => "x11",
-        6379 => "redis", 6443 => "kubernetes", 6667 => "irc", 8009 => "ajp13", 9092 => "kafka", 9100 => "jetdirect",
-        9200 => "elasticsearch", 9389 => "adws", 10250 => "kubelet", 11211 => "memcached", 27017 => "mongodb",
-        47001 => "winrm", 61616 => "activemq", _ => "unknown",
+        2376 => "docker-tls", 2379 => "etcd", 3128 => "squid", 3268 => "globalcat-ldap", 3269 => "globalcat-ldaps", 3306 => "mysql",
+        3389 => "ms-wbt-server", 3632 => "distccd", 3690 => "svnserve", 4222 => "nats", 4369 => "epmd", 5060 => "sip", 5353 => "mdns", 5432 => "postgresql",
+        5555 => "adb", 5671 => "amqps", 5672 => "amqp", 5900 | 5901 => "vnc", 5985 => "winrm", 5986 => "winrm-ssl", 6000 => "x11",
+        6379 => "redis", 6443 => "kubernetes", 6667 => "irc", 6697 => "ircs", 8009 => "ajp13", 8883 => "mqtts", 9042 => "cassandra", 9092 => "kafka",
+        9100..=9107 => "jetdirect", 9200 => "elasticsearch", 9389 => "adws", 9418 => "git", 10250 => "kubelet", 11211 => "memcached", 25565 => "minecraft",
+        27017 => "mongodb", 47001 => "winrm", 61616 => "activemq", _ => "unknown",
     }
 }
 
 fn likely_tls(p: u16) -> bool {
-    matches!(p, 443 | 465 | 636 | 993 | 995 | 2376 | 3269 | 4443 | 5986 | 6443 | 7443 | 8443 | 8834 | 9443 | 10250 | 10443)
+    matches!(p, 443 | 465 | 563 | 636 | 853 | 990 | 992 | 993 | 995 | 2376 | 3269 | 4443 | 5061 | 5671 | 5986 | 6443 | 6697 | 7443 | 8006 | 8443 | 8834 | 8883 | 9443 | 10250 | 10443)
 }
+/// TLS services that speak first, once the handshake is done.
+fn greets_in_tls(p: u16) -> bool { matches!(p, 465 | 563 | 990 | 992 | 993 | 995 | 6697) }
 fn likely_http(p: u16) -> bool {
-    matches!(p, 80 | 81 | 3000 | 5000 | 5601 | 5985 | 8000 | 8008 | 8080 | 8081 | 8088 | 8089 | 8888 | 9000 | 9090 | 9200 | 47001)
+    matches!(p, 80 | 81 | 2375 | 3000 | 5000 | 5601 | 5984 | 5985 | 8000 | 8001 | 8008 | 8080 | 8081 | 8086 | 8088 | 8089 | 8090 | 8181 | 8888 | 8983 | 9000 | 9090 | 9200 | 15672 | 47001)
+}
+/// JetDirect ports print whatever they receive.
+fn prints(p: u16) -> bool { matches!(p, 9100..=9107) }
+
+/// Name of a service inside TLS.
+fn secure(name: &str, tls: bool) -> String {
+    let s = tls && matches!(name, "http" | "imap" | "pop3" | "smtp" | "ldap" | "ftp" | "irc" | "nntp" | "telnet" | "mqtt" | "amqp" | "sip");
+    format!("{name}{}", if s { "s" } else { "" })
 }
 
-async fn read_some(s: &mut TcpStream, wait: Duration) -> Vec<u8> {
-    let mut buf = vec![0u8; 4096];
-    match timeout(wait, s.read(&mut buf)).await {
-        Ok(Ok(n)) => { buf.truncate(n); buf }
-        _ => Vec::new(),
+/// Service name for people, which shows TLS where the name alone does not.
+pub fn label(s: &Service) -> String {
+    let told = matches!(s.name.as_str(), "https" | "imaps" | "pop3s" | "smtps" | "ldaps" | "ftps" | "ircs" | "nntps" | "telnets" | "mqtts" | "amqps" | "sips" | "globalcat-ldaps")
+        || s.name.contains("ssl") || s.name.contains("tls");
+    format!("{}{}", if s.tls && !told { "ssl/" } else { "" }, s.name)
+}
+
+/// Address of a host for URLs and Host headers.
+pub fn host_of(a: SocketAddr) -> String { if a.is_ipv6() { format!("[{}]", a.ip()) } else { a.ip().to_string() } }
+
+/// One port to identify.
+#[derive(Clone)]
+pub struct Look {
+    pub addr: SocketAddr,
+    pub name: Option<Arc<str>>,
+    /// Usual time to wait for an answer.
+    pub wait: Duration,
+    /// Give slow services the time they need. Off when hundreds of ports are open, which is
+    /// a tarpit or a SYN proxy more often than a server.
+    pub patient: bool,
+    pub gate: Arc<Gate>,
+    pub queue: Arc<Queue>,
+}
+
+/// Time spent waiting for a turn. With --max-rate that can be most of the time, and it is not the service that is slow.
+#[derive(Default)]
+pub struct Queue { waiting: AtomicUsize, millis: AtomicU64 }
+
+impl Look {
+    async fn turn(&self) {
+        // Counted on the way out, because a question that is no longer needed is dropped while it waits.
+        struct Place<'a>(&'a Queue, Instant);
+        impl Drop for Place<'_> {
+            fn drop(&mut self) {
+                self.0.millis.fetch_add(self.1.elapsed().as_millis() as u64, Relaxed);
+                self.0.waiting.fetch_sub(1, Relaxed);
+            }
+        }
+        self.queue.waiting.fetch_add(1, Relaxed);
+        let _place = Place(&self.queue, Instant::now());
+        self.gate.pass().await;
+    }
+
+    /// Resolves once `limit` has passed, not counting the time in the queue.
+    async fn expired(&self, limit: Duration) {
+        let start = Instant::now();
+        loop {
+            let left = (limit + Duration::from_millis(self.queue.millis.load(Relaxed))).saturating_sub(start.elapsed());
+            if !left.is_zero() { sleep(left).await }
+            else if self.queue.waiting.load(Relaxed) > 0 { sleep(Duration::from_millis(50)).await }
+            else { return }
+        }
     }
 }
 
-async fn probe(addr: SocketAddr, data: &[u8], wait: Duration) -> Vec<u8> {
-    let Ok(Ok(mut s)) = timeout(wait, TcpStream::connect(addr)).await else { return Vec::new() };
-    if s.write_all(data).await.is_err() { return Vec::new(); }
-    read_some(&mut s, wait).await
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+type Conn = Box<dyn Io>;
+
+struct Reply { data: Vec<u8>, closed: bool }
+
+async fn open(l: &Look, tls: bool) -> Option<Conn> {
+    l.turn().await;
+    connect(l, tls).await
 }
 
-fn apply_sig(svc: &mut Service, data: &[u8]) -> bool {
-    for (name, product, re) in SIGS.iter() {
-        if let Some(c) = re.captures(data) {
-            let g = |i: usize| c.get(i).map(|m| short(&String::from_utf8_lossy(m.as_bytes()), 80)).unwrap_or_default();
-            svc.name = (*name).into();
-            svc.product = (*product).into();
-            svc.version = g(1);
-            svc.info = g(2);
-            return true;
+async fn connect(l: &Look, tls: bool) -> Option<Conn> {
+    if tls {
+        let s = net::tls_connect(l.addr, l.name.as_deref(), l.wait * 2).await.ok()?;
+        return Some(Box::new(s));
+    }
+    Some(Box::new(timeout(l.wait * 2, net::dial(l.addr)).await.ok()?.ok()?))
+}
+
+/// Collect a reply that may come in several pieces.
+async fn listen(s: &mut Conn, wait: Duration) -> Reply {
+    // The rest follows soon, but nobody may keep us here by sending a byte now and then.
+    let (mut until, end) = (Instant::now() + wait, Instant::now() + wait + Duration::from_secs(1));
+    let mut data = Vec::with_capacity(2048);
+    while data.len() < page::CAP {
+        match timeout_at(until.min(end), s.read_buf(&mut data)).await {
+            Ok(Ok(n)) if n > 0 => {
+                let more = match Page::complete(&data) { Some(true) => break, Some(false) => 1000, None => 200 };
+                until = Instant::now() + Duration::from_millis(more);
+            }
+            Ok(_) => return Reply { data, closed: true },
+            Err(_) => break,
         }
+    }
+    Reply { data, closed: false }
+}
+
+async fn say(s: &mut Conn, data: &[u8], wait: Duration) -> Option<()> {
+    timeout(wait, async { s.write_all(data).await?; s.flush().await }).await.ok()?.ok()
+}
+
+/// Ask one question on a connection of its own.
+async fn ask(l: &Look, tls: bool, data: &[u8], wait: Duration) -> Option<Reply> {
+    l.turn().await;
+    ask_now(l, tls, data, wait).await
+}
+
+async fn ask_now(l: &Look, tls: bool, data: &[u8], wait: Duration) -> Option<Reply> {
+    let mut s = connect(l, tls).await?;
+    say(&mut s, data, l.wait).await?;
+    Some(listen(&mut s, wait).await)
+}
+
+/// Did the question come back? An echo service would otherwise pass for whatever it was asked about.
+fn echoed(question: &[u8], reply: &[u8]) -> bool { reply.starts_with(question) || (reply.len() >= 8 && question.starts_with(reply)) }
+
+/// Try everything that is left, a few questions at a time. Returns the first reply that means something.
+async fn others(l: Look, tls: bool) -> Option<Vec<u8>> {
+    let port = l.addr.port();
+    let mut left: Vec<_> = PROBES.iter().filter(|p| p.rank.is_some() && (p.tls || !tls) && !p.ports.contains(&port)).collect();
+    left.sort_by_key(|p| p.rank);
+    if !l.patient { left.retain(|p| p.rank == Some(1)); }
+    for batch in left.chunks(6) {
+        let mut set = JoinSet::new();
+        for p in batch {
+            let (l, p): (_, &'static probes::Probe) = (l.clone(), p);
+            set.spawn(async move { ask(&l, tls, &p.data, l.wait).await.map(|r| r.data) });
+        }
+        while let Some(r) = set.join_next().await {
+            if let Ok(Some(d)) = r && sigs::known(&d) { return Some(d); }
+        }
+    }
+    None
+}
+
+/// What was learned about a port.
+pub struct Found {
+    pub svc: Service,
+    /// Another host name that the service redirects to.
+    pub name: Option<String>,
+    /// Nothing ever came back.
+    pub silent: bool,
+    /// The service told what it is. Otherwise its name is a guess from the port number, and no ground for findings.
+    pub sure: bool,
+}
+
+/// An open port that was not looked at.
+pub fn unknown(port: u16, proto: &str) -> Service {
+    Service { port, proto: proto.into(), state: "open".into(), name: guess(port).into(), ..Default::default() }
+}
+
+/// Find out what listens on a port. Keeps what is known when time runs out or the user stops the run.
+pub async fn identify(l: &Look) -> Found {
+    let mut f = Found { svc: unknown(l.addr.port(), "tcp"), name: None, silent: true, sure: false };
+    tokio::select! {
+        _ = detect(l, &mut f) => {}
+        _ = l.expired(l.wait * if l.patient { 14 } else { 6 }) => {}
+        _ = stop::wait() => {}
+    }
+    if !f.sure && !matches!(f.svc.name.as_str(), "unknown" | "ssl") {
+        f.svc.info = if f.svc.info.is_empty() { "guess from the port number".into() } else { format!("{} (name guessed from the port number)", f.svc.info) };
+    }
+    f
+}
+
+async fn detect(l: &Look, f: &mut Found) {
+    let port = l.addr.port();
+    if prints(port) {
+        if let Some(mut s) = open(l, false).await { let r = listen(&mut s, l.wait).await; settle(l, f, &r.data, false).await; }
+        if f.silent { f.svc.info = "not probed, because printers print what they receive".into(); }
+        return;
+    }
+    let mut tls_tried = likely_tls(port);
+    if tls_tried && tls(l, f, false).await { return; }
+    for p in PROBES.iter().filter(|p| p.ports.contains(&port) && !likely_tls(port)) {
+        let Some(r) = ask(l, false, &p.data, l.wait).await else { continue };
+        // A Java debugger answers with the very same words, so ask something that only an echo repeats.
+        const WORD: &[u8] = b"pincer echo test\r\n";
+        if echoed(&p.data, &r.data) && ask(l, false, WORD, l.wait).await.is_some_and(|r| echoed(WORD, &r.data)) { return echo(f); }
+        if settle(l, f, &r.data, false).await { return; }
+    }
+
+    // Services that talk first.
+    let mut shut = false;
+    if !likely_http(port) {
+        let mut s = open(l, false).await;
+        if s.is_none() { s = open(l, false).await; }
+        let Some(mut s) = s else { return };
+        let r = listen(&mut s, l.wait).await;
+        if !r.data.is_empty() { settle(l, f, &r.data, true).await; return; }
+        shut = r.closed;
+    }
+
+    // A first page can take seconds, and so can a greeting held back by a reverse DNS lookup, so one
+    // connection stays open for those while the others are asked.
+    let get = page::request(l, false, "/");
+    l.turn().await;
+    let slow = ask_now(l, false, &get, l.wait * if l.patient { 6 } else { 2 });
+    tokio::pin!(slow);
+    let (mut late, mut all_tried) = (None, false);
+    let reply = match timeout(l.wait * 2, &mut slow).await {
+        Ok(r) => r,
+        Err(_) => {
+            if !tls_tried && tls(l, f, false).await { return; }
+            (tls_tried, all_tried) = (true, true);
+            let rest = others(l.clone(), false);
+            tokio::pin!(rest);
+            tokio::select! {
+                r = &mut slow => { if r.as_ref().is_none_or(|r| r.data.is_empty()) { late = rest.await; } r }
+                d = &mut rest => match d { Some(d) => { late = Some(d); None } None => slow.await },
+            }
+        }
+    };
+    if let Some(d) = late { settle(l, f, &d, false).await; return; }
+    let Some(r) = reply else { return };
+    if let Some(p) = Page::parse(&r.data) {
+        f.silent = false;
+        // An ordinary page can mention HTTPS servers too, so only a handshake proves that this is one.
+        if p.wants_tls(port) && !tls_tried && tls(l, f, true).await && !f.svc.product.is_empty() { return; }
+        let inside = f.svc.tls.then(|| (f.svc.cert.clone(), std::mem::take(&mut f.svc.info)));
+        f.sure = true;
+        let to = page::apply(l, &mut f.svc, &p, false).await;
+        if f.name.is_none() { f.name = to; }
+        // The real pages may be out of reach behind TLS, but the error page still tells the product.
+        if let Some((cert, info)) = inside { (f.svc.name, f.svc.cert, f.svc.info) = ("https".into(), cert, info); }
+        return;
+    }
+    if echoed(&get, &r.data) { return echo(f); }
+    // A TLS alert, or a connection that ends without a word, in reply to plain text.
+    if (r.data.is_empty() || r.data.starts_with(&[0x15, 3])) && !tls_tried && tls(l, f, false).await { return; }
+    if settle(l, f, &r.data, false).await { return; }
+    if r.data.is_empty() && r.closed && shut {
+        f.svc.info = "accepts connections and closes them at once".into();
+        return;
+    }
+    let rest = if all_tried { None } else { others(l.clone(), false).await };
+    if let Some(d) = rest { settle(l, f, &d, false).await; } else { settle(l, f, &r.data, true).await; }
+    if f.silent && r.closed { f.svc.info = "closes the connection without an answer".into(); }
+}
+
+fn echo(f: &mut Found) {
+    (f.svc.name, f.svc.info) = ("echo".into(), "sends back what it receives".into());
+    (f.silent, f.sure) = (false, true);
+}
+
+/// Take a reply as the answer. With `last` even one that means nothing, which is then shown as it is.
+async fn settle(l: &Look, f: &mut Found, data: &[u8], last: bool) -> bool {
+    if data.is_empty() { return false; }
+    f.silent = false;
+    let tls = f.svc.tls;
+    if sigs::apply(&mut f.svc, data) {
+        f.sure = true;
+        enrich(l, &mut f.svc).await;
+        f.svc.name = secure(&f.svc.name, tls);
+        return true;
+    }
+    if last {
+        // It said something, but not what the port number promises.
+        if f.svc.is_http() { f.svc.name = if tls { "ssl" } else { "unknown" }.into(); }
+        f.svc.info = crate::ui::short(&read::text(data), 80);
     }
     false
 }
 
-fn apply_http(svc: &mut Service, p: &Page, tls: bool) {
-    svc.name = if tls { "https" } else { "http" }.into();
-    svc.tls = tls;
-    let server = clean(&p.header("server"));
-    let (prod, rest) = server.split_once('/').unwrap_or((&server, ""));
-    svc.product = short(prod, 60);
-    svc.version = short(rest, 60);
-    let mut info = vec![p.status.to_string()];
-    if !p.title().is_empty() { info.push(format!("\"{}\"", p.title())); }
-    if !p.header("location").is_empty() { info.push(format!("→ {}", short(&p.header("location"), 80))); }
-    if !p.header("x-powered-by").is_empty() { info.push(short(&p.header("x-powered-by"), 40)); }
-    if let Some(c) = &p.cert && !c.names.is_empty() { info.push(format!("cert: {}", short(&c.names.join(","), 80))); }
-    svc.info = info.join(" ");
-    svc.cert = p.cert.clone();
-}
-
-/// `Some(true)` if the port speaks HTTPS, `Some(false)` if TLS but not HTTP.
-async fn try_tls(svc: &mut Service, addr: SocketAddr, name: Option<&str>, http: &reqwest::Client) -> Option<bool> {
-    // Prefer the name so that SNI picks the right certificate.
-    let host = name.map_or_else(|| host_of(addr), String::from);
-    match fetch(http.get(format!("https://{host}:{}/", addr.port())), 65_536).await {
-        Ok(p) => { apply_http(svc, &p, true); Some(true) }
-        Err(e) if e.is_connect() || e.is_timeout() => None,
-        Err(_) => {
-            svc.tls = true;
-            if svc.name == "unknown" { svc.name = "ssl".into(); }
-            Some(false)
+/// Try TLS and look inside. True once the port is known to speak it.
+async fn tls(l: &Look, f: &mut Found, http: bool) -> bool {
+    let port = l.addr.port();
+    l.turn().await;
+    let (mut s, cert): (Conn, _) = match net::hello(l.addr, l.name.as_deref(), l.wait * if l.patient { 2 } else { 1 }).await {
+        Hello::Tls(s, c) => (s, c),
+        Hello::Refused(c) => {
+            (f.silent, f.svc.tls, f.svc.cert) = (false, true, c);
+            if http { f.svc.name = "https".into(); }
+            if f.svc.name == "unknown" { f.svc.name = "ssl".into(); }
+            f.svc.info = "TLS handshake refused, it may want a client certificate or an old version".into();
+            return true;
         }
-    }
-}
-
-pub fn host_of(a: SocketAddr) -> String {
-    if a.is_ipv6() { format!("[{}]", a.ip()) } else { a.ip().to_string() }
-}
-
-pub async fn identify(addr: SocketAddr, name: Option<&str>, http: &reqwest::Client, wait: Duration) -> Service {
-    let port = addr.port();
-    let mut svc = Service { port, proto: "tcp".into(), state: "open".into(), name: guess(port).into(), ..Default::default() };
-
-    if likely_tls(port) && try_tls(&mut svc, addr, name, http).await.is_some() { return svc; }
-
-    // Services that talk first.
-    if !likely_http(port) {
-        let Ok(Ok(mut s)) = timeout(wait, TcpStream::connect(addr)).await else { return svc };
-        let b = read_some(&mut s, wait).await;
-        if !b.is_empty() {
-            if !apply_sig(&mut svc, &b) { svc.info = short(&String::from_utf8_lossy(&b), 80); }
-            return svc;
-        }
-    }
-
-    let host = name.map_or_else(|| host_of(addr), String::from);
-    let req = format!("GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: {}\r\n\r\n", crate::net::UA);
-    let r = probe(addr, req.as_bytes(), wait * 2).await;
-    if r.starts_with(b"HTTP/") {
-        let text = String::from_utf8_lossy(&r).to_lowercase();
-        if (text.contains("https port") || text.contains("https server")) && try_tls(&mut svc, addr, name, http).await == Some(true) {
-            return svc;
-        }
-        match fetch(http.get(format!("http://{host}:{port}/")), 65_536).await {
-            Ok(p) => apply_http(&mut svc, &p, false),
-            Err(_) => svc.name = "http".into(),
-        }
-        return svc;
-    }
-    // A TLS alert record (or an empty close) in reply to plaintext.
-    if (r.is_empty() || r.starts_with(&[0x15, 0x03])) && !likely_tls(port) && try_tls(&mut svc, addr, name, http).await.is_some() {
-        return svc;
-    }
-    if !r.is_empty() && apply_sig(&mut svc, &r) {
-        enrich(&mut svc, addr, wait).await;
-        return svc;
-    }
-
-    let probes: &[&[u8]] = match port {
-        3389 => &[RDP],
-        139 | 445 => &[SMB],
-        5432 => &[PG_SSL],
-        6379 => &[b"PING\r\n"],
-        11211 => &[b"version\r\n"],
-        _ => &[RDP, SMB, PG_SSL, b"PING\r\n", b"version\r\n"],
+        Hello::No(_) => return false,
     };
-    for p in probes {
-        let b = probe(addr, p, wait).await;
-        if !b.is_empty() && apply_sig(&mut svc, &b) {
-            enrich(&mut svc, addr, wait).await;
-            return svc;
-        }
+    (f.silent, f.svc.tls, f.svc.cert) = (false, true, cert);
+    if f.svc.name == "unknown" { f.svc.name = "ssl".into(); }
+
+    let first = PROBES.iter().find(|p| p.tls && p.ports.contains(&port));
+    let mut r = Reply { data: Vec::new(), closed: false };
+    if greets_in_tls(port) { r = listen(&mut s, l.wait).await; }
+    else if let Some(p) = first && say(&mut s, &p.data, l.wait).await.is_some() { r = listen(&mut s, l.wait).await; }
+    if settle(l, f, &r.data, false).await { return true; }
+    if first.is_some() || r.closed || !r.data.is_empty() {
+        match open(l, true).await { Some(n) => s = n, None => return true }
     }
-    if !r.is_empty() { svc.info = short(&String::from_utf8_lossy(&r), 80); }
-    svc
+    // A server that speaks first has done so by the time this arrives, so it is found as well.
+    let get = page::request(l, true, "/");
+    if say(&mut s, &get, l.wait).await.is_none() { return true; }
+    let r = listen(&mut s, l.wait * if l.patient { 5 } else { 2 }).await;
+    if let Some(p) = Page::parse(&r.data) { f.sure = true; f.name = page::apply(l, &mut f.svc, &p, true).await; return true; }
+    if echoed(&get, &r.data) { echo(f); return true; }
+    if settle(l, f, &r.data, false).await { return true; }
+    // PostgreSQL drops clients that open with TLS but do not name its protocol. It answers the older way to start.
+    if let Some(d) = ask(l, false, probes::POSTGRES, l.wait).await && d.data == b"S" && settle(l, f, &d.data, false).await { return true; }
+    if l.patient && let Some(d) = others(l.clone(), true).await { settle(l, f, &d, false).await; } else { settle(l, f, &r.data, true).await; }
+    if !f.sure && r.closed && r.data.is_empty() { f.svc.info = "ends the connection after the handshake, it may want a client certificate".into(); }
+    true
 }
 
-/// Follow-up query for services that only reveal their version when asked.
-async fn enrich(svc: &mut Service, addr: SocketAddr, wait: Duration) {
+/// Follow-up question for services that only reveal their version when asked.
+async fn enrich(l: &Look, svc: &mut Service) {
+    let tls = svc.tls;
     match svc.name.as_str() {
         "redis" => {
-            let b = String::from_utf8_lossy(&probe(addr, b"INFO server\r\n", wait).await).into_owned();
-            if let Some(v) = b.lines().find_map(|l| l.strip_prefix("redis_version:")) {
-                svc.version = short(v, 20);
-                svc.info = "no authentication".into();
-            } else if b.contains("NOAUTH") {
+            let Some(r) = ask(l, tls, b"INFO server\r\n", l.wait).await else { return };
+            let t = read::text(&r.data);
+            if let Some(v) = t.lines().find_map(|l| l.strip_prefix("redis_version:")) {
+                (svc.version, svc.info) = (crate::ui::short(v, 20), "no authentication".into());
+                if let Some(os) = t.lines().find_map(|l| l.strip_prefix("os:")) { svc.detail("os", os); }
+            } else if ["NOAUTH", "NOPERM", "operation not permitted"].iter().any(|s| t.contains(s)) {
                 svc.info = "authentication required".into();
+            } else if t.contains("DENIED") {
+                svc.info = "protected mode, only local clients".into();
             }
         }
-        "memcached" if svc.version.is_empty() => {
-            let b = probe(addr, b"version\r\n", wait).await;
-            apply_sig(svc, &b);
+        // Offering SMB2 as well always gets SMB2, so whether SMB1 is still on needs its own question.
+        "microsoft-ds" if svc.product == "SMB 2+" => {
+            let r = ask(l, false, &probes::SMB1, l.wait).await.map(|r| r.data).unwrap_or_default();
+            // Bytes 37 and 38 hold the chosen dialect; ffff means that none was acceptable.
+            if r.get(4..8) == Some(b"\xffSMB") && r.get(37..39).is_some_and(|d| d != [0xff, 0xff]) { svc.product = "SMB (v1 enabled)".into(); }
+        }
+        "memcached" if svc.version.is_empty() => if let Some(r) = ask(l, false, b"version\r\n", l.wait).await { sigs::apply(svc, &r.data); },
+        // The version comes after joining, in numeric 004.
+        "irc" => {
+            let nick = format!("p{:06x}", fastrand::u32(..0x100_0000));
+            let Some(mut s) = open(l, tls).await else { return };
+            if say(&mut s, format!("NICK {nick}\r\nUSER {nick} 0 * :{nick}\r\n").as_bytes(), l.wait).await.is_none() { return; }
+            let mut t = String::new();
+            for _ in 0..4 {
+                let r = listen(&mut s, l.wait).await;
+                t += &read::text(&r.data);
+                // Some servers want proof that the client is alive first.
+                if let Some(p) = t.lines().rev().find_map(|l| l.strip_prefix("PING ")) { let _ = say(&mut s, format!("PONG {p}\r\n").as_bytes(), l.wait).await; }
+                if r.closed || t.contains(" 004 ") || t.len() > page::CAP { break; }
+            }
+            let _ = say(&mut s, b"QUIT\r\n", l.wait).await;
+            if let Some(v) = t.lines().find_map(|l| l.split_once(" 004 ")).and_then(|(_, r)| r.split_whitespace().nth(2)) {
+                let (name, v) = match v.strip_prefix("Unreal") { Some(n) => ("UnrealIRCd", n), None => v.rsplit_once('-').filter(|(n, _)| !n.is_empty()).unwrap_or(("", v)) };
+                (svc.product, svc.version) = (crate::ui::short(name, 40), crate::ui::short(v, 40));
+            }
         }
         _ => {}
     }
-}
-
-/// Exposure problems and well-known vulnerable versions.
-/// Version matches are hints: distributions backport fixes without changing the banner.
-pub fn findings(host: &str, s: &Service) -> Vec<Finding> {
-    let at = format!("{host}:{}", s.port);
-    let mut out = Vec::new();
-    let mut add = |sev, title: &str, detail: &str| out.push(Finding::new(sev, "network", title, detail, &at));
-    let v = ver(&s.version);
-    let known = !v.is_empty();
-    match s.name.as_str() {
-        "redis" if s.info == "no authentication" =>
-            add(Severity::High, "Redis accepts unauthenticated commands", "Set requirepass/ACLs and bind it to localhost."),
-        "memcached" => add(Severity::Medium, "Memcached is reachable", "Memcached has no authentication by default."),
-        "telnet" => add(Severity::Medium, "Telnet is enabled", "Credentials cross the network in clear text."),
-        "microsoft-ds" if s.product.contains("v1") => add(Severity::Medium, "SMBv1 is enabled", "Check for MS17-010 and disable SMBv1."),
-        _ => {}
-    }
-    if s.port == 2375 && s.is_http() {
-        add(Severity::Critical, "Docker API exposed without TLS", "Whoever reaches this port can normally get root on the host.");
-    }
-    if known {
-        match s.product.as_str() {
-            "vsftpd" if v == [2, 3, 4] => add(Severity::Critical, "vsftpd 2.3.4", "This release was distributed with a backdoor (CVE-2011-2523)."),
-            "ProFTPD" if v.starts_with(&[1, 3, 5]) => add(Severity::High, "ProFTPD 1.3.5", "Possibly affected by mod_copy (CVE-2015-3306)."),
-            "OpenSSH" if v >= vec![8, 5] && v < vec![9, 8] =>
-                add(Severity::Low, "OpenSSH in the regreSSHion range", "CVE-2024-6387 affects 8.5p1 to 9.7p1 unless the distro patched it."),
-            "Exim" if v >= vec![4, 87] && v < vec![4, 92] => add(Severity::High, "Exim 4.87 to 4.91", "Possibly affected by CVE-2019-10149."),
-            "Apache" if v.starts_with(&[2, 4, 49]) || v.starts_with(&[2, 4, 50]) =>
-                add(Severity::Critical, "Apache 2.4.49/2.4.50", "Path traversal, CVE-2021-41773 / CVE-2021-42013."),
-            _ => {}
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn id(b: &[u8]) -> (String, String, String) {
-        let mut s = Service::default();
-        apply_sig(&mut s, b);
-        (s.name, s.product, s.version)
+
+    #[tokio::test]
+    async fn waiting_for_a_turn_costs_no_time() {
+        let (gate, ms) = (Gate::new(Some(1), 1), Duration::from_millis);
+        let l = Look { addr: "127.0.0.1:1".parse().unwrap(), name: None, wait: ms(100), patient: true, gate, queue: Arc::default() };
+        // The first turn is free and the second comes a second later.
+        let turns = async { l.turn().await; l.turn().await; };
+        tokio::select! { biased; _ = turns => {} _ = l.expired(ms(200)) => panic!("the queue was counted") }
+        // A question that is dropped while it waits is out of the queue as well.
+        assert!(timeout(ms(50), l.turn()).await.is_err());
+        assert_eq!(l.queue.waiting.load(Relaxed), 0);
+        assert!(timeout(ms(3000), l.expired(ms(100))).await.is_ok());
     }
+
     #[test]
-    fn signatures() {
-        let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
-        assert_eq!(id(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3\r\n"), t("ssh", "OpenSSH", "9.6p1"));
-        assert_eq!(id(b"220 (vsFTPd 2.3.4)\r\n"), t("ftp", "vsftpd", "2.3.4"));
-        assert_eq!(id(b"J\0\0\0\x0a5.5.5-10.11.6-MariaDB-0\0abc"), t("mysql", "MariaDB", "10.11.6"));
-        assert_eq!(id(b"220 mx ESMTP Postfix\r\n"), t("smtp", "Postfix", ""));
-        assert_eq!(id(b"\x03\0\0\x13\x0e\xd0\0\0").0, "ms-wbt-server");
+    fn echoes() {
+        assert!(echoed(b"GET / HTTP/1.1\r\n", b"GET / HTTP/1.1\r\n> ") && echoed(b"GET / HTTP/1.1\r\n", b"GET / HT"));
+        // One letter in common means nothing.
+        assert!(!echoed(b"GET / HTTP/1.1\r\n", b"G") && !echoed(b"PING\r\n", b"") && !echoed(b"PING\r\n", b"+PONG\r\n"));
     }
-    #[test]
-    fn smb_length_is_right() { assert_eq!(SMB.len() - 4, SMB[3] as usize); }
 }
