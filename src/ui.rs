@@ -9,14 +9,30 @@ fn color_on() -> bool {
 }
 
 pub fn paint(code: &str, s: &str) -> String {
-    if color_on() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+    if color_on() {
+        format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
-pub fn bold(s: &str) -> String { paint("1", s) }
-pub fn dim(s: &str) -> String { paint("2", s) }
-pub fn red(s: &str) -> String { paint("1;31", s) }
-pub fn green(s: &str) -> String { paint("32", s) }
-pub fn yellow(s: &str) -> String { paint("33", s) }
-pub fn cyan(s: &str) -> String { paint("36", s) }
+pub fn bold(s: &str) -> String {
+    paint("1", s)
+}
+pub fn dim(s: &str) -> String {
+    paint("2", s)
+}
+pub fn red(s: &str) -> String {
+    paint("1;31", s)
+}
+pub fn green(s: &str) -> String {
+    paint("32", s)
+}
+pub fn yellow(s: &str) -> String {
+    paint("33", s)
+}
+pub fn cyan(s: &str) -> String {
+    paint("36", s)
+}
 
 /// Strip control and bidi-override characters from untrusted text.
 pub fn clean(s: &str) -> String {
@@ -34,20 +50,31 @@ pub fn clean(s: &str) -> String {
 
 pub fn short(s: &str, max: usize) -> String {
     let s = clean(s);
-    if s.chars().count() <= max { return s; }
+    if s.chars().count() <= max {
+        return s;
+    }
     s.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
 }
 
 pub fn banner(tool: &str, target: &str) {
-    println!("{} {} {}", red("🦀 pincer"), bold(tool), dim(&format!("→ {}", clean(target))));
+    println!(
+        "{} {} {}",
+        red("🦀 pincer"),
+        bold(tool),
+        dim(&format!("→ {}", clean(target)))
+    );
 }
 
 pub fn section(title: &str) {
     println!("\n{} {}", cyan("══"), bold(title));
 }
 
-pub fn info(s: &str) { println!("{} {s}", cyan("[*]")); }
-pub fn warn(s: &str) { eprintln!("{} {s}", yellow("[!]")); }
+pub fn info(s: &str) {
+    println!("{} {s}", cyan("[*]"));
+}
+pub fn warn(s: &str) {
+    eprintln!("{} {s}", yellow("[!]"));
+}
 
 pub fn bar(len: u64, what: &str) -> indicatif::ProgressBar {
     let pb = indicatif::ProgressBar::new(len);

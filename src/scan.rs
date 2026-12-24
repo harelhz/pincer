@@ -38,7 +38,13 @@ pub struct ScanArgs {
     pub udp: bool,
 }
 
-struct HostState { t: Target, srtt: AtomicU64, var: AtomicU64, closed: AtomicUsize, filtered: AtomicUsize }
+struct HostState {
+    t: Target,
+    srtt: AtomicU64,
+    var: AtomicU64,
+    closed: AtomicUsize,
+    filtered: AtomicUsize,
+}
 
 impl HostState {
     fn learn(&self, rtt: Duration) {
@@ -48,20 +54,28 @@ impl HostState {
             self.var.store(r / 2, Relaxed);
             self.srtt.store(r, Relaxed);
         } else {
-            self.var.store((self.var.load(Relaxed) * 3 + s.abs_diff(r)) / 4, Relaxed);
+            self.var
+                .store((self.var.load(Relaxed) * 3 + s.abs_diff(r)) / 4, Relaxed);
             self.srtt.store((s * 7 + r) / 8, Relaxed);
         }
     }
     fn wait(&self, max: Duration) -> Duration {
         match self.srtt.load(Relaxed) {
             0 => max,
-            s => Duration::from_micros(s * 2 + self.var.load(Relaxed) * 6).max(Duration::from_millis(300)).min(max),
+            s => Duration::from_micros(s * 2 + self.var.load(Relaxed) * 6)
+                .max(Duration::from_millis(300))
+                .min(max),
         }
     }
 }
 
 #[derive(PartialEq)]
-enum State { Open, Closed, Filtered, Busy }
+enum State {
+    Open,
+    Closed,
+    Filtered,
+    Busy,
+}
 
 async fn knock(addr: SocketAddr, wait: Duration) -> (State, Duration) {
     let t = Instant::now();
@@ -74,7 +88,9 @@ async fn knock(addr: SocketAddr, wait: Duration) -> (State, Duration) {
             if own { State::Closed } else { State::Open }
         }
         Ok(Err(e)) => match e.kind() {
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => State::Closed,
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => {
+                State::Closed
+            }
             std::io::ErrorKind::AddrNotAvailable => State::Busy,
             _ if matches!(e.raw_os_error(), Some(23 | 24 | 105 | 10024 | 10055)) => State::Busy,
             _ => State::Filtered,
@@ -90,7 +106,9 @@ async fn alive(ip: IpAddr, wait: Duration) -> bool {
         set.spawn(knock(SocketAddr::new(ip, p), wait));
     }
     while let Some(r) = set.join_next().await {
-        if matches!(r, Ok((State::Open | State::Closed, _))) { return true; }
+        if matches!(r, Ok((State::Open | State::Closed, _))) {
+            return true;
+        }
     }
     false
 }
@@ -98,23 +116,35 @@ async fn alive(ip: IpAddr, wait: Duration) -> bool {
 async fn discover(targets: Vec<Target>, wait: Duration, budget: usize) -> Vec<Target> {
     let sem = Arc::new(tokio::sync::Semaphore::new((budget / 10).clamp(1, 256)));
     let pb = ui::bar(targets.len() as u64, "host discovery");
-    let tasks: Vec<_> = targets.into_iter().map(|t| {
-        let (sem, pb) = (sem.clone(), pb.clone());
-        tokio::spawn(async move {
-            let _p = sem.acquire().await;
-            let up = alive(t.ip, wait).await;
-            pb.inc(1);
-            up.then_some(t)
+    let tasks: Vec<_> = targets
+        .into_iter()
+        .map(|t| {
+            let (sem, pb) = (sem.clone(), pb.clone());
+            tokio::spawn(async move {
+                let _p = sem.acquire().await;
+                let up = alive(t.ip, wait).await;
+                pb.inc(1);
+                up.then_some(t)
+            })
         })
-    }).collect();
+        .collect();
     let mut up = Vec::new();
-    for t in tasks { if let Ok(Some(t)) = t.await { up.push(t); } }
+    for t in tasks {
+        if let Ok(Some(t)) = t.await {
+            up.push(t);
+        }
+    }
     pb.finish_and_clear();
     up
 }
 
 /// Returns (host index, port) for every open port.
-async fn sweep(hosts: Arc<Vec<HostState>>, ports: Arc<Vec<u16>>, a: &ScanArgs, budget: usize) -> Vec<(usize, u16)> {
+async fn sweep(
+    hosts: Arc<Vec<HostState>>,
+    ports: Arc<Vec<u16>>,
+    a: &ScanArgs,
+    budget: usize,
+) -> Vec<(usize, u16)> {
     let total = hosts.len() * ports.len();
     let pb = ui::bar(total as u64, "port scan");
     let next = Arc::new(AtomicUsize::new(0));
@@ -126,7 +156,9 @@ async fn sweep(hosts: Arc<Vec<HostState>>, ports: Arc<Vec<u16>>, a: &ScanArgs, b
             let mut found = Vec::new();
             loop {
                 let i = next.fetch_add(1, Relaxed);
-                if i >= total { return found; }
+                if i >= total {
+                    return found;
+                }
                 // Interleave hosts so that no single one takes the whole burst.
                 let (h, port) = (i % hosts.len(), ports[i / hosts.len()]);
                 let host = &hosts[h];
@@ -134,11 +166,25 @@ async fn sweep(hosts: Arc<Vec<HostState>>, ports: Arc<Vec<u16>>, a: &ScanArgs, b
                 let (mut tries, mut busy) = (0, 0);
                 loop {
                     match knock(addr, host.wait(max)).await {
-                        (State::Open, d) => { host.learn(d); found.push((h, port)); break; }
-                        (State::Closed, d) => { host.learn(d); host.closed.fetch_add(1, Relaxed); break; }
-                        (State::Busy, _) if busy < 20 => { busy += 1; sleep(Duration::from_millis(50 * busy)).await; }
+                        (State::Open, d) => {
+                            host.learn(d);
+                            found.push((h, port));
+                            break;
+                        }
+                        (State::Closed, d) => {
+                            host.learn(d);
+                            host.closed.fetch_add(1, Relaxed);
+                            break;
+                        }
+                        (State::Busy, _) if busy < 20 => {
+                            busy += 1;
+                            sleep(Duration::from_millis(50 * busy)).await;
+                        }
                         _ if tries < retries => tries += 1,
-                        _ => { host.filtered.fetch_add(1, Relaxed); break; }
+                        _ => {
+                            host.filtered.fetch_add(1, Relaxed);
+                            break;
+                        }
                     }
                 }
                 pb.inc(1);
@@ -146,7 +192,9 @@ async fn sweep(hosts: Arc<Vec<HostState>>, ports: Arc<Vec<u16>>, a: &ScanArgs, b
         });
     }
     let mut open = Vec::new();
-    while let Some(r) = set.join_next().await { open.extend(r.unwrap_or_default()); }
+    while let Some(r) = set.join_next().await {
+        open.extend(r.unwrap_or_default());
+    }
     pb.finish_and_clear();
     open.sort_unstable();
     open
@@ -169,7 +217,9 @@ fn udp_payload(port: u16) -> Vec<u8> {
 
 /// UDP is only reported open when something answers; silence proves nothing.
 async fn udp_port(ip: IpAddr, port: u16, wait: Duration) -> Option<Service> {
-    let any: SocketAddr = if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().ok()?;
+    let any: SocketAddr = if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
+        .parse()
+        .ok()?;
     let s = UdpSocket::bind(any).await.ok()?;
     s.connect((ip, port)).await.ok()?;
     let mut buf = [0u8; 2048];
@@ -177,9 +227,30 @@ async fn udp_port(ip: IpAddr, port: u16, wait: Duration) -> Option<Service> {
         s.send(&udp_payload(port)).await.ok()?;
         match timeout(wait, s.recv(&mut buf)).await {
             Ok(Ok(n)) => {
-                let text: String = String::from_utf8_lossy(&buf[..n]).chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' }).collect();
-                let info = if port == 161 { "community 'public' accepted: ".to_string() + text.rsplit("  ").next().unwrap_or("") } else { format!("{n} byte reply") };
-                return Some(Service { port, proto: "udp".into(), state: "open".into(), name: services::guess(port).into(), info: ui::short(&info, 100), ..Default::default() });
+                let text: String = String::from_utf8_lossy(&buf[..n])
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_graphic() || c == ' ' {
+                            c
+                        } else {
+                            ' '
+                        }
+                    })
+                    .collect();
+                let info = if port == 161 {
+                    "community 'public' accepted: ".to_string()
+                        + text.rsplit("  ").next().unwrap_or("")
+                } else {
+                    format!("{n} byte reply")
+                };
+                return Some(Service {
+                    port,
+                    proto: "udp".into(),
+                    state: "open".into(),
+                    name: services::guess(port).into(),
+                    info: ui::short(&info, 100),
+                    ..Default::default()
+                });
             }
             Ok(Err(_)) => return None, // ICMP port unreachable
             Err(_) => {}
@@ -200,29 +271,62 @@ pub async fn run(a: &ScanArgs) -> Result<Report> {
         targets = discover(targets, Duration::from_millis(a.timeout.min(1000)), budget).await;
         ui::info(&format!("{} of {n} hosts up", targets.len()));
     }
-    let hosts: Arc<Vec<HostState>> = Arc::new(targets.into_iter().map(|t| HostState {
-        t, srtt: 0.into(), var: 0.into(), closed: 0.into(), filtered: 0.into(),
-    }).collect());
+    let hosts: Arc<Vec<HostState>> = Arc::new(
+        targets
+            .into_iter()
+            .map(|t| HostState {
+                t,
+                srtt: 0.into(),
+                var: 0.into(),
+                closed: 0.into(),
+                filtered: 0.into(),
+            })
+            .collect(),
+    );
     let nports = ports.len();
-    let open = if hosts.is_empty() { vec![] } else { sweep(hosts.clone(), Arc::new(ports), a, budget).await };
+    let open = if hosts.is_empty() {
+        vec![]
+    } else {
+        sweep(hosts.clone(), Arc::new(ports), a, budget).await
+    };
     let swept = started.elapsed();
 
-    let http = net::client(net::ClientOpts { timeout: Duration::from_secs(5), ..Default::default() })?;
+    let http = net::client(net::ClientOpts {
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    })?;
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut jobs = Vec::new();
     for &(h, port) in &open {
         let (http, sem, hosts, skip) = (http.clone(), sem.clone(), hosts.clone(), a.no_service);
-        jobs.push((h, tokio::spawn(async move {
-            let t = &hosts[h].t;
-            if skip {
-                return Service { port, proto: "tcp".into(), state: "open".into(), name: services::guess(port).into(), ..Default::default() };
-            }
-            let _p = sem.acquire().await;
-            services::identify(SocketAddr::new(t.ip, port), t.name.as_deref(), &http, Duration::from_millis(1200)).await
-        })));
+        jobs.push((
+            h,
+            tokio::spawn(async move {
+                let t = &hosts[h].t;
+                if skip {
+                    return Service {
+                        port,
+                        proto: "tcp".into(),
+                        state: "open".into(),
+                        name: services::guess(port).into(),
+                        ..Default::default()
+                    };
+                }
+                let _p = sem.acquire().await;
+                services::identify(
+                    SocketAddr::new(t.ip, port),
+                    t.name.as_deref(),
+                    &http,
+                    Duration::from_millis(1200),
+                )
+                .await
+            }),
+        ));
     }
     let mut by_host: Vec<Vec<Service>> = (0..hosts.len()).map(|_| vec![]).collect();
-    for (h, j) in jobs { by_host[h].push(j.await?); }
+    for (h, j) in jobs {
+        by_host[h].push(j.await?);
+    }
 
     if a.udp {
         let mut set = tokio::task::JoinSet::new();
@@ -232,35 +336,78 @@ pub async fn run(a: &ScanArgs) -> Result<Report> {
                 set.spawn(async move { (h, udp_port(ip, p, Duration::from_millis(1000)).await) });
             }
         }
-        while let Some(Ok((h, s))) = set.join_next().await { by_host[h].extend(s); }
+        while let Some(Ok((h, s))) = set.join_next().await {
+            by_host[h].extend(s);
+        }
     }
 
     for (host, mut svcs) in hosts.iter().zip(by_host) {
         svcs.sort_by(|a, b| (&a.proto, a.port).cmp(&(&b.proto, b.port)));
         let ip = host.t.ip.to_string();
-        for s in &svcs { rep.findings.extend(services::findings(&ip, s)); }
-        let h = Host { ip, name: host.t.name.clone(), closed: host.closed.load(Relaxed), filtered: host.filtered.load(Relaxed), services: svcs };
+        for s in &svcs {
+            rep.findings.extend(services::findings(&ip, s));
+        }
+        let h = Host {
+            ip,
+            name: host.t.name.clone(),
+            closed: host.closed.load(Relaxed),
+            filtered: host.filtered.load(Relaxed),
+            services: svcs,
+        };
         print_host(&h);
         rep.hosts.push(h);
     }
     rep.sort();
     if !rep.findings.is_empty() {
         ui::section("Findings");
-        for f in &rep.findings { println!("{}", f.show()); }
+        for f in &rep.findings {
+            println!("{}", f.show());
+        }
     }
     rep.seconds = started.elapsed().as_secs_f64();
     println!();
-    ui::info(&format!("{} host(s) × {nports} ports swept in {:.2}s, {:.2}s in total", hosts.len(), swept.as_secs_f64(), rep.seconds));
+    ui::info(&format!(
+        "{} host(s) × {nports} ports swept in {:.2}s, {:.2}s in total",
+        hosts.len(),
+        swept.as_secs_f64(),
+        rep.seconds
+    ));
     Ok(rep)
 }
 
 fn print_host(h: &Host) {
     ui::section(&format!("{} {}", h.ip, h.name.as_deref().unwrap_or("")));
-    println!("{}", ui::dim(&format!("{} open, {} closed, {} filtered", h.services.len(), h.closed, h.filtered)));
-    if h.services.is_empty() { return; }
-    println!("{}", ui::bold(&format!("{:<11}{:<7}{:<16}VERSION", "PORT", "STATE", "SERVICE")));
+    println!(
+        "{}",
+        ui::dim(&format!(
+            "{} open, {} closed, {} filtered",
+            h.services.len(),
+            h.closed,
+            h.filtered
+        ))
+    );
+    if h.services.is_empty() {
+        return;
+    }
+    println!(
+        "{}",
+        ui::bold(&format!(
+            "{:<11}{:<7}{:<16}VERSION",
+            "PORT", "STATE", "SERVICE"
+        ))
+    );
     for s in &h.services {
-        let v = [&s.product, &s.version, &s.info].into_iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" ");
-        println!("{:<11}{} {:<15} {v}", format!("{}/{}", s.port, s.proto), ui::green(&format!("{:<6}", s.state)), s.name);
+        let v = [&s.product, &s.version, &s.info]
+            .into_iter()
+            .filter(|x| !x.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "{:<11}{} {:<15} {v}",
+            format!("{}/{}", s.port, s.proto),
+            ui::green(&format!("{:<6}", s.state)),
+            s.name
+        );
     }
 }

@@ -48,17 +48,39 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    if let Some(p) = &cli.output && !matches!(p.extension().and_then(|e| e.to_str()), Some("json" | "html" | "htm")) {
+    if let Some(p) = &cli.output
+        && !matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("json" | "html" | "htm")
+        )
+    {
         anyhow::bail!("output file must end in .json or .html");
     }
     let rep: Report = match &cli.cmd {
-        Cmd::Scan(a) => { ui::banner("scan", &a.targets.join(" ")); scan::run(a).await? }
-        Cmd::Fuzz(a) => { ui::banner("fuzz", &a.url); fuzz::run(a).await? }
-        Cmd::Web(a) => { ui::banner("web", &a.url); web::run(a).await? }
-        Cmd::Dns(a) => { ui::banner("dns", &a.domain); dns::run(a).await? }
-        Cmd::Recon(a) => { ui::banner("recon", &a.targets.join(" ")); recon::run(a).await? }
+        Cmd::Scan(a) => {
+            ui::banner("scan", &a.targets.join(" "));
+            scan::run(a).await?
+        }
+        Cmd::Fuzz(a) => {
+            ui::banner("fuzz", &a.url);
+            fuzz::run(a).await?
+        }
+        Cmd::Web(a) => {
+            ui::banner("web", &a.url);
+            web::run(a).await?
+        }
+        Cmd::Dns(a) => {
+            ui::banner("dns", &a.domain);
+            dns::run(a).await?
+        }
+        Cmd::Recon(a) => {
+            ui::banner("recon", &a.targets.join(" "));
+            recon::run(a).await?
+        }
         Cmd::Peas(a) => pincer::peas(a.show_secrets),
     };
-    if let Some(p) = &cli.output { rep.save(p)?; }
+    if let Some(p) = &cli.output {
+        rep.save(p)?;
+    }
     Ok(())
 }

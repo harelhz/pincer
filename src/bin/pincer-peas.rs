@@ -16,7 +16,9 @@ fn main() {
         }
     }
     let rep = pincer::peas(show);
-    if let Some(p) = out && let Err(e) = rep.save(&p) {
+    if let Some(p) = out
+        && let Err(e) = rep.save(&p)
+    {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
