@@ -2,7 +2,7 @@
 pub use crate::http::{ClientOpts, Page, UA, client, fetch, parse_headers};
 use crate::{stop, ui};
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -119,6 +119,7 @@ pub async fn parse_targets(args: &[String]) -> Result<Vec<Target>> {
     let mut found: BTreeMap<usize, Vec<Target>> = BTreeMap::new();
     let (mut names, sem, mut total) = (tokio::task::JoinSet::new(), Arc::new(Semaphore::new(32)), 0);
     for (i, s) in specs(args)?.into_iter().enumerate() {
+        if s.is_empty() { bail!("a target is empty"); }
         if let Some(ips) = expand(&s)? {
             total += ips.len();
             found.insert(i, ips.into_iter().map(|ip| Target { ip, scope: 0, name: None }).collect());
@@ -141,8 +142,21 @@ pub async fn parse_targets(args: &[String]) -> Result<Vec<Target>> {
             Err(_) => {}
         }
     }
-    let mut seen = HashSet::new();
-    let out: Vec<_> = found.into_values().flatten().filter(|t| seen.insert((t.ip, t.scope))).collect();
+    let (mut out, mut at, mut twice): (Vec<Target>, HashMap<_, usize>, Vec<String>) = Default::default();
+    for t in found.into_values().flatten() {
+        let first = *at.entry((t.ip, t.scope)).or_insert(out.len());
+        let Some(known) = out.get_mut(first) else { out.push(t); continue };
+        match (&known.name, t.name) {
+            (Some(k), Some(n)) if !k.eq_ignore_ascii_case(&n) => twice.push(format!("{n} is at the same address as {k}")),
+            // A name says more than the bare address.
+            (None, n) => known.name = n,
+            _ => {}
+        }
+    }
+    if !twice.is_empty() {
+        let more = if twice.len() > 3 { format!(" and {} more like this", twice.len() - 3) } else { String::new() };
+        ui::info(&ui::clean(&format!("scanned once: {}{more}", twice[..twice.len().min(3)].join(", "))));
+    }
     if out.is_empty() { bail!("no targets"); }
     Ok(out)
 }
@@ -258,6 +272,12 @@ mod tests {
         let _ = std::fs::remove_file(&f);
         assert_eq!(t.iter().map(|t| t.ip.to_string()).collect::<Vec<_>>(), ["127.0.0.9", "127.0.0.8"]);
         assert!(parse_targets(&strings(&["no-such-host.invalid"])).await.is_err());
+        assert_eq!(parse_targets(&strings(&["127.0.0.1", ""])).await.unwrap_err().to_string(), "a target is empty");
+        // The name is kept, wherever it stands.
+        for order in [["127.0.0.1", "localhost"], ["localhost", "127.0.0.1"]] {
+            let t = parse_targets(&strings(&order)).await.unwrap();
+            assert_eq!(t.iter().filter(|t| t.ip.is_ipv4()).map(|t| t.name.as_deref()).collect::<Vec<_>>(), [Some("localhost")]);
+        }
     }
 
     #[tokio::test]

@@ -143,7 +143,7 @@ pub async fn run(a: &DnsArgs) -> Result<Report> {
         let base = records(&domain, &res, &mut out).await;
         if base.answers {
             services(&domain, &res, &mut out).await;
-            transfers(&domain, if a.only_given { vec![] } else { base.ns }, &res, &mut out).await;
+            transfers(&domain, if a.only_given { vec![] } else { base.ns }, if a.only_given { 30 } else { 2000 }, &res, &mut out).await;
         }
         let own = |n: &str| n.ends_with(&format!(".{domain}")).then(|| n.to_string());
         if !a.no_brute && !base.answers && !stop::requested() { ui::warn("nothing answers questions about this domain, so there is no brute force"); }
@@ -262,7 +262,8 @@ async fn services(domain: &str, res: &Arc<Resolver>, out: &mut Found) {
 }
 
 /// Ask every name server for the whole zone, all at once, because each may take a minute.
-async fn transfers(domain: &str, ns: Vec<String>, res: &Arc<Resolver>, out: &mut Found) {
+/// Prints the first `most` records.
+async fn transfers(domain: &str, ns: Vec<String>, most: usize, res: &Arc<Resolver>, out: &mut Found) {
     let mut servers: Vec<(String, SocketAddr)> = Vec::new();
     for m in lookups(res, ns.iter().take(50).flat_map(|n| [(n.clone(), A), (n.clone(), AAAA)]).collect()).await.into_iter().zip(ns.iter().flat_map(|n| [n, n])) {
         let (Ok(m), n) = m else { continue };
@@ -290,9 +291,9 @@ async fn transfers(domain: &str, ns: Vec<String>, res: &Arc<Resolver>, out: &mut
         if told.remove(&n) { ui::section(&format!("Zone transfer from {n}")); }
         for r in &z.records {
             // Everything is in the report; a terminal is no place for a hundred thousand lines.
-            if out.rep.records.len() - before < 2000 { out.show(r); } else { out.keep(r); }
+            if out.rep.records.len() - before < most { out.show(r); } else { out.keep(r); }
         }
-        let more = (out.rep.records.len() - before).saturating_sub(2000);
+        let more = (out.rep.records.len() - before).saturating_sub(most);
         if more > 0 { println!("{}", ui::dim(&format!("and {more} more, save them with -o"))); }
     }
 }

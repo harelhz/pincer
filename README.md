@@ -120,6 +120,11 @@ output unless you pass `--show-secrets`. `--fast` leaves out the search for them
 - Brotli and zstd answers are not decoded.
 - There is no script engine like nmap's NSE. `web` accepts your own checks from a TOML file.
 
+## Credits
+
+- `peas` links to [GTFOBins](https://gtfobins.github.io) for the techniques it names.
+- The most common names in the built-in subdomain list follow [SecLists](https://github.com/danielmiessler/SecLists) (MIT).
+
 ## License
 
 MIT

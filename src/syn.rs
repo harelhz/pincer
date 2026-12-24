@@ -89,9 +89,10 @@ pub async fn sweep(targets: &[IpAddr], ports: &[u16], o: &SynOpts) -> Result<Vec
 /// Find hosts that are up: ARP on the local network, otherwise ICMP echo and
 /// timestamp, SYN to 443 and ACK to 80. Asks twice, waiting up to `wait` each time.
 /// Behind a router, large networks take a second for every 200 addresses (see `MAX_SILENT`).
-pub async fn discover(targets: &[IpAddr], wait: Duration) -> Result<Vec<IpAddr>> {
+/// `rate` is a limit in packets per second, as in `SynOpts`.
+pub async fn discover(targets: &[IpAddr], wait: Duration, rate: Option<u32>) -> Result<Vec<IpAddr>> {
     let targets = targets.to_vec();
-    offload(move |halt| find(&targets, wait, &halt)).await
+    offload(move |halt| find(&targets, wait, rate, &halt)).await
 }
 
 /// Tells a scan thread to end, on Ctrl-C or when its future is dropped.
@@ -296,19 +297,22 @@ fn options(mut o: &[u8]) -> (String, u8) {
     (order, scale)
 }
 
-/// Guess the system behind a SYN/ACK. The rules follow nmap's fingerprint
-/// database: each pattern belongs to the named family in most of its entries,
-/// and patterns shared by many systems give no answer.
+/// Guess the system behind a SYN/ACK. Every network stack writes its TCP options in
+/// an order of its own. Those of Linux, XNU, FreeBSD and OpenBSD can be read in their
+/// source code, and Windows and Cisco IOS are easy to recognize in any packet capture.
 fn guess_os(ttl: u8, window: u16, order: &str, scale: u8) -> &'static str {
     // Routers count the TTL down from 64, 128 or 255.
     match (ttl, order) {
+        // tcp_options_write(), with and without timestamps.
         (..=64, "MSTNW" | "MNNSNW") => "probably Linux",
-        (65..=128, "MNWST" | "MNWNNS" | "MNWNNTNNS" | "MNNS" | "MST") => "probably Windows",
+        // The same with and without timestamps, and without window scaling.
+        (65..=128, "MNWST" | "MNWNNS" | "MNNS") => "probably Windows",
         (..=64, "MNWNNTSE") if scale >= 2 => "probably macOS or iOS",
-        (..=64, "MNWNNTSE" | "MNWST") if window == u16::MAX => "probably FreeBSD or a relative",
+        // tcp_addoptions()
+        (..=64, "MNWST") if window == u16::MAX => "probably FreeBSD or a relative",
+        // syn_cache_respond()
         (..=64, "MNNSNWNNT") => "probably OpenBSD",
-        (..=64, "NNTMNWNNS") => "probably Solaris",
-        (129.., "M" | "ME" | "MNWNNT" | "MWE") => "probably network gear or an embedded device",
+        (129.., "M") => "probably network gear or an embedded device",
         _ => "",
     }
 }
@@ -1599,7 +1603,7 @@ struct Candidate {
     given_up: bool,
 }
 
-fn find(targets: &[IpAddr], wait: Duration, halt: &Halt) -> Result<Vec<IpAddr>> {
+fn find(targets: &[IpAddr], wait: Duration, rate: Option<u32>, halt: &Halt) -> Result<Vec<IpAddr>> {
     let net = Net::open(targets)?;
     let arp = Arp::open().context("cannot open a socket for ARP")?;
     let table = lans();
@@ -1626,7 +1630,7 @@ fn find(targets: &[IpAddr], wait: Duration, halt: &Halt) -> Result<Vec<IpAddr>> 
     // Small networks are asked all at once, so there an estimate would be nonsense.
     let eta = if list.len() > 2 * MAX_SILENT { ", eta {eta}" } else { "" };
     if let Ok(style) = ProgressStyle::with_template(&format!("{{spinner:.cyan}} {{msg}} [{{bar:32.cyan/blue}}] {{pos}}/{{len}} asked{eta}")) { bar.set_style(style.progress_chars("━╸─")); }
-    let (mut inbox, mut crowd, mut purse, mut unsent) = (Vec::new(), Crowd::default(), Purse::new(BLIND_RATE), Unsent::default());
+    let (mut inbox, mut crowd, mut purse, mut unsent) = (Vec::new(), Crowd::default(), Purse::new(rate.map_or(BLIND_RATE, f64::from).min(BLIND_RATE)), Unsent::default());
     // What to do next: when, for which host, and the number of the question.
     let mut todo: BinaryHeap<Reverse<(u64, usize, u16)>> = BinaryHeap::new();
     let mut next = 0;
@@ -1658,8 +1662,8 @@ fn find(targets: &[IpAddr], wait: Duration, halt: &Halt) -> Result<Vec<IpAddr>> 
             // sure by asking through the kernel, whose routes may be more special.
             let brief = c.lan.is_some() && (round == 0 || quiet > 256);
             let sent = match (n % QUESTIONS, c.lan, r.src, r.ip) {
-                // Broadcasts are a burden for the whole network, so they cost more.
-                (0, Some(card), IpAddr::V4(us), IpAddr::V4(who)) => { purse.level -= 3.0; arp.ask(card, us, who) }
+                // Broadcasts are a burden for the whole network, so they cost more, unless there is a limit anyway.
+                (0, Some(card), IpAddr::V4(us), IpAddr::V4(who)) => { if rate.is_none() { purse.level -= 3.0; } arp.ask(card, us, who) }
                 (0, ..) => net.ping(r, round, false),
                 (1, ..) => net.syn(r, 443, round),
                 (2, ..) => net.ack(r, 80, 4 + round),
@@ -1669,7 +1673,7 @@ fn find(targets: &[IpAddr], wait: Duration, halt: &Halt) -> Result<Vec<IpAddr>> 
             purse.pay();
             match sent {
                 // Let the queue drain. The second round makes up for this one.
-                Err(e) if congested(&e) => purse.level -= 100.0,
+                Err(e) if congested(&e) => purse.level -= purse.rate / 100.0,
                 Err(e) => unsent.note(e),
                 Ok(()) => {}
             }
@@ -1867,6 +1871,7 @@ mod tests {
         assert_eq!(guess(116, 65535, &windows), "probably Windows");
         assert_eq!(guess(64, 65535, &mac), "probably macOS or iOS");
         assert_eq!(guess(250, 4128, &[2, 4, 2, 24]), "probably network gear or an embedded device");
+        assert_eq!((guess_os(64, 65535, "MNWST", 6), guess_os(128, 8192, "MNWST", 8), guess_os(64, 16384, "MNNSNWNNT", 6)), ("probably FreeBSD or a relative", "probably Windows", "probably OpenBSD"));
         // Shared by many systems, or contradictory.
         for (ttl, order) in [(64, "M"), (128, "M"), (64, ""), (128, "MSTNW"), (64, "MNWNNS")] { assert_eq!(guess_os(ttl, 8192, order, 8), "", "{ttl} {order}"); }
     }

@@ -42,7 +42,7 @@ pub struct ScanArgs {
     /// Extra attempts for ports that do not answer
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(..=20))]
     pub retries: u32,
-    /// Start at most N connections per second, for fragile networks
+    /// Start at most N connections per second (packets with --syn), for fragile networks
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_rate: Option<u32>,
     /// Skip service and version detection

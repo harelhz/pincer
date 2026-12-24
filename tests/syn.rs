@@ -156,7 +156,7 @@ fn ipv6() {
         let r = scan("fd77::2", &(1..=1000).collect::<Vec<_>>(), &opts()).await;
         assert_eq!(counts(&r, &[22, 80, 443]), (887, 110));
         assert_eq!(r.os, "probably Linux");
-        let up = syn::discover(&[ip("fd77::2"), ip("fd77::3"), ip(TARGET)], Duration::from_millis(300)).await.unwrap();
+        let up = syn::discover(&[ip("fd77::2"), ip("fd77::3"), ip(TARGET)], Duration::from_millis(300), None).await.unwrap();
         assert_eq!(up, [ip("fd77::2"), ip(TARGET)]);
     });
 }
@@ -204,14 +204,14 @@ fn discovery() {
         // Drops everything, but has to answer ARP.
         lab.firewall(&["in meta l4proto { tcp, udp, icmp } drop"]);
         let net: Vec<IpAddr> = (1..=254).map(|n| ip(&format!("10.77.0.{n}"))).collect();
-        assert_eq!(syn::discover(&net, Duration::from_millis(300)).await.unwrap(), [ip("10.77.0.1"), ip(TARGET)]);
+        assert_eq!(syn::discover(&net, Duration::from_millis(300), None).await.unwrap(), [ip("10.77.0.1"), ip(TARGET)]);
         // Behind a router ARP is no help, but any of the probes will do.
         lab.target("ip addr add 10.78.0.1/32 dev lo; ip addr add 10.78.0.2/32 dev lo");
         sh("ip route add 10.78.0.0/24 via 10.77.0.2");
         let far = [ip("10.78.0.1"), ip("10.78.0.2")];
-        let found = async || syn::discover(&far, Duration::from_millis(200)).await.unwrap();
+        let found = async || syn::discover(&far, Duration::from_millis(200), None).await.unwrap();
         // Nothing to ask: say why instead of reporting that nobody is there.
-        let e = syn::discover(&[ip("192.0.2.1")], Duration::from_millis(200)).await.unwrap_err();
+        let e = syn::discover(&[ip("192.0.2.1")], Duration::from_millis(200), None).await.unwrap_err();
         assert!(e.to_string().contains("192.0.2.1"), "{e}");
         assert!(found().await.is_empty());
         for rule in ["icmp type echo-request", "icmp type timestamp-request", "tcp dport 443", "tcp dport 80"] {
@@ -297,6 +297,19 @@ fn keeps_to_the_rate_limit() {
 }
 
 #[test]
+fn discovery_keeps_to_the_rate_limit() {
+    isolated("discovery_keeps_to_the_rate_limit", async {
+        let _lab = Lab::new();
+        let net: Vec<IpAddr> = (1..=64).map(|n| ip(&format!("10.77.0.{n}"))).collect();
+        let t = Instant::now();
+        assert_eq!(syn::discover(&net, Duration::from_millis(300), Some(200)).await.unwrap(), [ip("10.77.0.1"), ip(TARGET)]);
+        // One ARP request for each of 63, then four questions for each of the 62 that are not there.
+        let t = t.elapsed().as_secs_f64();
+        assert!((1.5..4.0).contains(&t), "311 packets at 200 per second took {t:.2}s");
+    });
+}
+
+#[test]
 fn stops_early_and_cleans_up() {
     isolated("stops_early_and_cleans_up", async {
         let lab = Lab::new();
@@ -364,7 +377,7 @@ fn big_networks_do_not_overwhelm_their_router() {
         sh("ip route add 10.79.0.0/21 via 10.77.0.2");
         let net: Vec<IpAddr> = (2..1390u16).chain(2036..2046).map(|n| ip(&format!("10.79.{}.{}", n >> 8, n & 255))).collect();
         let live = [ip("10.79.7.250"), ip("10.79.7.251")];
-        assert_eq!(syn::discover(&net, Duration::from_millis(500)).await.unwrap(), live);
+        assert_eq!(syn::discover(&net, Duration::from_millis(500), None).await.unwrap(), live);
         // Routers need a while to forget what they looked for.
         tokio::time::sleep(Duration::from_millis(3500)).await;
         let r = syn::sweep(&net, &[80, 81], &opts()).await.unwrap();

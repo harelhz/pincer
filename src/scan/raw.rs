@@ -29,7 +29,7 @@ mod linux {
 
     pub async fn discover(targets: Vec<Target>, a: &ScanArgs) -> Result<Vec<Target>> {
         let ips: Vec<IpAddr> = targets.iter().map(|t| t.ip).collect();
-        let up: HashSet<IpAddr> = syn::discover(&ips, Duration::from_millis(a.timeout)).await?.into_iter().collect();
+        let up: HashSet<IpAddr> = syn::discover(&ips, Duration::from_millis(a.timeout), a.max_rate).await?.into_iter().collect();
         Ok(targets.into_iter().filter(|t| up.contains(&t.ip)).collect())
     }
 
