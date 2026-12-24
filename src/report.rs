@@ -7,13 +7,22 @@ use std::path::Path;
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
-pub enum Severity { Info, Low, Medium, High, Critical }
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
 
 impl Severity {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Info => "info", Self::Low => "low", Self::Medium => "medium",
-            Self::High => "high", Self::Critical => "critical",
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
         }
     }
     pub fn tag(self) -> String {
@@ -38,7 +47,13 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn new(severity: Severity, category: &str, title: impl AsRef<str>, detail: impl AsRef<str>, target: impl AsRef<str>) -> Self {
+    pub fn new(
+        severity: Severity,
+        category: &str,
+        title: impl AsRef<str>,
+        detail: impl AsRef<str>,
+        target: impl AsRef<str>,
+    ) -> Self {
         Self {
             severity,
             category: category.into(),
@@ -49,8 +64,12 @@ impl Finding {
     }
     pub fn show(&self) -> String {
         let mut s = format!("{} {}", self.severity.tag(), ui::bold(&self.title));
-        if !self.target.is_empty() { let _ = write!(s, " {}", ui::dim(&self.target)); }
-        if !self.detail.is_empty() { let _ = write!(s, "\n         {}", self.detail); }
+        if !self.target.is_empty() {
+            let _ = write!(s, " {}", ui::dim(&self.target));
+        }
+        if !self.detail.is_empty() {
+            let _ = write!(s, "\n         {}", self.detail);
+        }
         s
     }
 }
@@ -80,7 +99,9 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn is_http(&self) -> bool { self.name == "http" || self.name == "https" }
+    pub fn is_http(&self) -> bool {
+        self.name == "http" || self.name == "https"
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -107,7 +128,11 @@ pub struct Hit {
 }
 
 #[derive(Serialize, Clone, Debug)]
-pub struct Record { pub name: String, pub kind: String, pub value: String }
+pub struct Record {
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+}
 
 #[derive(Serialize, Debug, Default)]
 pub struct Report {
@@ -127,19 +152,34 @@ pub struct Report {
 
 impl Report {
     pub fn new(tool: &str, target: &str) -> Self {
-        Self { tool: tool.into(), target: ui::clean(target), started: now(), ..Default::default() }
+        Self {
+            tool: tool.into(),
+            target: ui::clean(target),
+            started: now(),
+            ..Default::default()
+        }
     }
 
-    pub fn sort(&mut self) { self.findings.sort_by_key(|f| std::cmp::Reverse(f.severity)); }
+    pub fn sort(&mut self) {
+        self.findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    }
 
-    pub fn count(&self, s: Severity) -> usize { self.findings.iter().filter(|f| f.severity == s).count() }
+    pub fn count(&self, s: Severity) -> usize {
+        self.findings.iter().filter(|f| f.severity == s).count()
+    }
 
     pub fn summary(&self) -> String {
-        [Severity::Critical, Severity::High, Severity::Medium, Severity::Low, Severity::Info]
-            .iter()
-            .map(|s| format!("{} {}", self.count(*s), s.name()))
-            .collect::<Vec<_>>()
-            .join(", ")
+        [
+            Severity::Critical,
+            Severity::High,
+            Severity::Medium,
+            Severity::Low,
+            Severity::Info,
+        ]
+        .iter()
+        .map(|s| format!("{} {}", self.count(*s), s.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -160,41 +200,82 @@ impl Report {
             "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'>\
              <title>pincer: {t}</title><style>{CSS}</style><main><h1>🦀 pincer <small>{tool}</small></h1>\
              <p class=meta>{t} · {started} · {secs:.1}s</p>",
-            t = esc(&self.target), tool = esc(&self.tool), started = self.started, secs = self.seconds
+            t = esc(&self.target),
+            tool = esc(&self.tool),
+            started = self.started,
+            secs = self.seconds
         );
         if !self.findings.is_empty() {
             h.push_str("<div class=cards>");
-            for s in [Severity::Critical, Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
-                let _ = write!(h, "<div class='card {0}'><b>{1}</b>{0}</div>", s.name(), self.count(s));
+            for s in [
+                Severity::Critical,
+                Severity::High,
+                Severity::Medium,
+                Severity::Low,
+                Severity::Info,
+            ] {
+                let _ = write!(
+                    h,
+                    "<div class='card {0}'><b>{1}</b>{0}</div>",
+                    s.name(),
+                    self.count(s)
+                );
             }
             h.push_str("</div><h2>Findings</h2>");
             for f in &self.findings {
                 let _ = write!(
                     h,
                     "<div class='f {s}'><span class=tag>{s}</span><b>{}</b><code>{}</code><p>{}</p></div>",
-                    esc(&f.title), esc(&f.target), esc(&f.detail), s = f.severity.name()
+                    esc(&f.title),
+                    esc(&f.target),
+                    esc(&f.detail),
+                    s = f.severity.name()
                 );
             }
         }
         for host in &self.hosts {
-            let _ = write!(h, "<h2>{} {}</h2>", esc(&host.ip), esc(host.name.as_deref().unwrap_or("")));
-            let rows = host.services.iter().map(|s| vec![
-                format!("{}/{}", s.port, s.proto), s.state.clone(), s.name.clone(),
-                format!("{} {}", s.product, s.version), s.info.clone(),
-            ]);
-            table(&mut h, &["Port", "State", "Service", "Version", "Info"], rows);
+            let _ = write!(
+                h,
+                "<h2>{} {}</h2>",
+                esc(&host.ip),
+                esc(host.name.as_deref().unwrap_or(""))
+            );
+            let rows = host.services.iter().map(|s| {
+                vec![
+                    format!("{}/{}", s.port, s.proto),
+                    s.state.clone(),
+                    s.name.clone(),
+                    format!("{} {}", s.product, s.version),
+                    s.info.clone(),
+                ]
+            });
+            table(
+                &mut h,
+                &["Port", "State", "Service", "Version", "Info"],
+                rows,
+            );
         }
         if !self.hits.is_empty() {
             h.push_str("<h2>Discovered content</h2>");
-            let rows = self.hits.iter().map(|x| vec![
-                x.status.to_string(), x.size.to_string(), x.url.clone(), x.redirect.clone().unwrap_or_default(),
-            ]);
+            let rows = self.hits.iter().map(|x| {
+                vec![
+                    x.status.to_string(),
+                    x.size.to_string(),
+                    x.url.clone(),
+                    x.redirect.clone().unwrap_or_default(),
+                ]
+            });
             table(&mut h, &["Status", "Size", "URL", "Redirect"], rows);
         }
         if !self.records.is_empty() {
             h.push_str("<h2>DNS</h2>");
-            table(&mut h, &["Name", "Type", "Value"],
-                self.records.iter().map(|r| vec![r.name.clone(), r.kind.clone(), r.value.clone()]));
+            table(
+                &mut h,
+                &["Name", "Type", "Value"],
+                self.records
+                    .iter()
+                    .map(|r| vec![r.name.clone(), r.kind.clone(), r.value.clone()]),
+            );
         }
         h.push_str("</main></html>");
         h
@@ -203,16 +284,24 @@ impl Report {
 
 fn table(h: &mut String, head: &[&str], rows: impl Iterator<Item = Vec<String>>) {
     h.push_str("<div class=scroll><table><tr>");
-    for c in head { let _ = write!(h, "<th>{c}"); }
+    for c in head {
+        let _ = write!(h, "<th>{c}");
+    }
     for r in rows {
         h.push_str("<tr>");
-        for c in r { let _ = write!(h, "<td>{}", esc(&c)); }
+        for c in r {
+            let _ = write!(h, "<td>{}", esc(&c));
+        }
     }
     h.push_str("</table></div>");
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 const CSS: &str = "
@@ -227,10 +316,18 @@ main{max-width:1000px;margin:auto;padding:32px 20px}h1{margin:0}h1 small{color:#
 
 /// Current time as `YYYY-MM-DD HH:MM:SS UTC`.
 pub fn now() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let (y, m, d) = civil((t / 86400) as i64);
     let s = t % 86400;
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", s / 3600, s / 60 % 60, s % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
 }
 
 fn civil(days: i64) -> (i64, i64, i64) {
@@ -241,12 +338,19 @@ fn civil(days: i64) -> (i64, i64, i64) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
+    (
+        yoe + era * 400 + i64::from(m <= 2),
+        m,
+        doy - (153 * mp + 2) / 5 + 1,
+    )
 }
 
 /// Numeric parts of a version string: `9.6p1` becomes `[9, 6, 1]`.
 pub fn ver(s: &str) -> Vec<u32> {
-    s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -265,7 +369,8 @@ mod tests {
     #[test]
     fn html_is_escaped() {
         let mut r = Report::new("t", "<script>");
-        r.findings.push(Finding::new(Severity::High, "x", "<img src=x>", "'\"", ""));
+        r.findings
+            .push(Finding::new(Severity::High, "x", "<img src=x>", "'\"", ""));
         let h = r.html();
         assert!(!h.contains("<script>") && !h.contains("<img"));
     }
