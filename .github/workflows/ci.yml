@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  static-peas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - name: Build pincer-peas the way the README says
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --bin pincer-peas --target x86_64-unknown-linux-gnu
+      - name: Runs, and needs no shared libraries
+        run: |
+          bin=target/x86_64-unknown-linux-gnu/release/pincer-peas
+          file "$bin" | grep -E 'static(ally|-pie) linked'
+          "$bin" --help
